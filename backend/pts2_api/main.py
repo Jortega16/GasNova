@@ -19,6 +19,7 @@ from pts2_sdk.exceptions import PTS2Error
 from .routers import (
     health, pumps, reports, tanks, websocket, live,
     users, shifts, scheduled_prices, print_receipt, settings, configuration, sync,
+    pts_push,
 )
 from .database import init_db, SessionLocal
 from .worker import scheduled_price_worker
@@ -126,6 +127,7 @@ def create_app() -> FastAPI:
             {"name": "shifts", "description": "Shift control and closures."},
             {"name": "scheduled-prices", "description": "Fuel price change schedules."},
             {"name": "print", "description": "Thermal receipt printing via ESC/POS (AON PR-255 / POS-80)."},
+            {"name": "billing", "description": "Facturación electrónica CR/PE integrada con FacturacionOrba."},
             {"name": "configuration", "description": "Mapeo de caras, mangueras y combustibles en el PTS-2 (3 pasos)."},
             {"name": "sync", "description": "Recuperación de transacciones faltantes desde la SD del PTS-2."},
         ],
@@ -148,6 +150,7 @@ def create_app() -> FastAPI:
         ("GET", "/"),
         ("GET", "/health"),
         ("GET", "/version"),
+        ("POST", "/pts-push"),  # el PTS-2 no maneja el token de sesión del dashboard
         ("GET", "/docs"),
         ("GET", "/openapi.json"),
         ("GET", "/redoc"),
@@ -193,6 +196,7 @@ def create_app() -> FastAPI:
     app.include_router(live.router)
     app.include_router(reports.router)
     app.include_router(websocket.router)
+    app.include_router(pts_push.router)
     app.include_router(users.router)
     app.include_router(shifts.router)
     app.include_router(scheduled_prices.router)
@@ -200,6 +204,9 @@ def create_app() -> FastAPI:
     app.include_router(settings.router)
     app.include_router(configuration.router)
     app.include_router(sync.router)
+    from .routers import reconciliation, billing
+    app.include_router(reconciliation.router)
+    app.include_router(billing.router)
 
     @app.exception_handler(PTS2Error)
     async def pts2_exception_handler(

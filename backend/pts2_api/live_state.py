@@ -33,6 +33,12 @@ class _PumpSnapshot:
     amount: float | None
     transaction: Any | None
     updated_at: float
+    fuel_grade_id: int | None = None
+    fuel_grade_name: str | None = None
+    price: float | None = None
+    last_volume: float | None = None
+    last_amount: float | None = None
+    last_transaction: Any | None = None
     # Pico de despacho desde la última autorización (detecta lift/hang sin surtir)
     fill_peak_volume: float = 0.0
     fill_peak_amount: float = 0.0
@@ -52,6 +58,9 @@ class LiveStateStore:
         self._lock = threading.Lock()
         self._pumps: dict[int, _PumpSnapshot] = {}
         self._tanks: dict[int, _TankSnapshot] = {}
+        self._last_pump_push_at: float | None = None
+        self._last_tank_push_at: float | None = None
+        self._last_tank_poll_at: float | None = None
 
     def reset_fill_cycle(self, pump_id: int) -> None:
         """Reinicia el pico de despacho (llamar al autorizar / cerrar trx)."""
@@ -97,6 +106,13 @@ class LiveStateStore:
         volume: float | None = None,
         amount: float | None = None,
         transaction: Any | None = None,
+        fuel_grade_id: int | None = None,
+        fuel_grade_name: str | None = None,
+        price: float | None = None,
+        last_volume: float | None = None,
+        last_amount: float | None = None,
+        last_transaction: Any | None = None,
+        from_push: bool = False,
     ) -> None:
         """Registra el último estado visto para una bomba en un sondeo reciente.
 
@@ -105,9 +121,37 @@ class LiveStateStore:
         se conserva el último precio conocido en vez de borrarlo — la
         ausencia en un paquete puntual no es señal de "ya no hay precio".
         """
+        now = time.monotonic()
         with self._lock:
             existing = self._pumps.get(pump_id)
             prices = nozzle_prices if nozzle_prices else (existing.nozzle_prices if existing else None)
+            same_nozzle = existing is not None and existing.nozzle == nozzle
+            resolved_grade_id = (
+                fuel_grade_id
+                if fuel_grade_id is not None
+                else (existing.fuel_grade_id if same_nozzle else None)
+            )
+            resolved_grade_name = (
+                fuel_grade_name
+                if fuel_grade_name is not None
+                else (existing.fuel_grade_name if same_nozzle else None)
+            )
+            resolved_price = price
+            if resolved_price is None and prices and nozzle and isinstance(nozzle, int) and 1 <= nozzle <= len(prices):
+                resolved_price = prices[nozzle - 1]
+            if resolved_price is None and same_nozzle:
+                resolved_price = existing.price
+            resolved_last_volume = (
+                last_volume if last_volume is not None else (existing.last_volume if existing else None)
+            )
+            resolved_last_amount = (
+                last_amount if last_amount is not None else (existing.last_amount if existing else None)
+            )
+            resolved_last_transaction = (
+                last_transaction
+                if last_transaction is not None
+                else (existing.last_transaction if existing else None)
+            )
             peak_vol = existing.fill_peak_volume if existing else 0.0
             peak_amt = existing.fill_peak_amount if existing else 0.0
             fill_seen = existing.fill_seen if existing else False
@@ -141,22 +185,61 @@ class LiveStateStore:
                 volume=volume,
                 amount=amount,
                 transaction=transaction,
-                updated_at=time.monotonic(),
+                updated_at=now,
+                fuel_grade_id=resolved_grade_id,
+                fuel_grade_name=resolved_grade_name,
+                price=resolved_price,
+                last_volume=resolved_last_volume,
+                last_amount=resolved_last_amount,
+                last_transaction=resolved_last_transaction,
                 fill_peak_volume=peak_vol,
                 fill_peak_amount=peak_amt,
                 fill_seen=fill_seen,
             )
+            if from_push:
+                self._last_pump_push_at = now
 
-    def update_tank(self, tank_id: int, data: dict[str, Any]) -> None:
+    def update_tank(self, tank_id: int, data: dict[str, Any], *, from_push: bool = False) -> None:
         """Registra la última medición vista para un tanque/sonda."""
+        now = time.monotonic()
         with self._lock:
-            self._tanks[tank_id] = _TankSnapshot(data=dict(data), updated_at=time.monotonic())
+            self._tanks[tank_id] = _TankSnapshot(data=dict(data), updated_at=now)
+            if from_push:
+                self._last_tank_push_at = now
+            else:
+                self._last_tank_poll_at = now
+
+    def mark_tanks_polled(self) -> None:
+        """Registra que ya se intentó consultar sondas recientemente."""
+        with self._lock:
+            self._last_tank_poll_at = time.monotonic()
+
+    def has_fresh_pump_push(self, max_age_seconds: float = 5.0) -> bool:
+        """True si el PTS-2 empujó estado de bombas dentro de `max_age_seconds`."""
+        with self._lock:
+            last = self._last_pump_push_at
+        return last is not None and (time.monotonic() - last) <= max_age_seconds
+
+    def has_fresh_tanks(self, max_age_seconds: float = 15.0) -> bool:
+        """True si hay datos (o sondeo reciente) de tanques dentro de `max_age_seconds`."""
+        now = time.monotonic()
+        with self._lock:
+            last_push = self._last_tank_push_at
+            last_poll = self._last_tank_poll_at
+        if last_push is not None and (now - last_push) <= max_age_seconds:
+            return True
+        if last_poll is not None and (now - last_poll) <= max_age_seconds:
+            return True
+        return False
 
     def clear(self) -> None:
         """Vacía la caché. Pensado para aislar pruebas entre sí."""
         with self._lock:
             self._pumps.clear()
             self._tanks.clear()
+            self._last_pump_push_at = None
+            self._last_tank_push_at = None
+            self._last_tank_poll_at = None
 
     def get_nozzle_prices(self, pump_id: int, max_age_seconds: float = 10.0) -> list[float] | None:
         """Devuelve los precios cacheados de una bomba si no superan `max_age_seconds`."""
@@ -184,6 +267,12 @@ class LiveStateStore:
                 "volume": snap.volume,
                 "amount": snap.amount,
                 "transaction": snap.transaction,
+                "fuel_grade_id": snap.fuel_grade_id,
+                "fuel_grade_name": snap.fuel_grade_name,
+                "price": snap.price,
+                "last_volume": snap.last_volume,
+                "last_amount": snap.last_amount,
+                "last_transaction": snap.last_transaction,
             }
         return result
 

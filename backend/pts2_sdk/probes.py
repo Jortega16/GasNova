@@ -20,18 +20,24 @@ class ProbesAPI:
         return ProbeMeasurement.model_validate(data or {"Probe": probe_id})
 
     def get_all_measurements(self) -> list[ProbeMeasurement]:
+        configuration = self._client.request_data("GetProbesConfiguration") or {}
+        probes = configuration.get("Probes", [])
         measurements = []
-        for probe_id in range(1, 5):
-            try:
-                meas = self.get_measurements(probe_id)
-                if meas and meas.product_volume is not None:
-                    measurements.append(meas)
-            except Exception:
+        for probe in probes:
+            probe_id = int(probe["Id"])
+            if not 1 <= probe_id <= 20:
                 continue
+            try:
+                measurements.append(self.get_measurements(probe_id))
+            except Exception as exc:
+                measurements.append(ProbeMeasurement.model_validate({"Probe": probe_id, "Status": "Error", "ReadError": str(exc)}))
         return measurements
 
     def get_tank_volume_for_height(self, tank_id: int, height: float) -> Any:
-        return self._client.request_data("ProbeGetTankVolumeForHeight", {"Tank": tank_id, "Height": height})
+        from .exceptions import PTS2ValidationError
+        if not 1 <= tank_id <= 20 or isinstance(height, bool) or height < 0 or int(height) != height:
+            raise PTS2ValidationError("Probe must be 1..20 and Height a nonnegative integer in mm")
+        return self._client.request_data("ProbeGetTankVolumeForHeight", {"Probe": tank_id, "Height": int(height)})
 
     @staticmethod
     def _extract_records(data: Any, keys: tuple[str, ...]) -> list[Mapping[str, Any]]:

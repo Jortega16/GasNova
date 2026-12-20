@@ -142,3 +142,43 @@ export async function printReceiptWithFallback(
     printReceiptWindow(r);
   }
 }
+
+export function printFiscalReceiptWindow(fiscalDoc: {
+  ticket_html_b64?: string | null;
+  consecutive?: string | null;
+  fiscal_key?: string | null;
+  status?: string;
+  country_code?: string;
+  currency?: string;
+  totals?: Record<string, unknown>;
+  lines?: Array<Record<string, unknown>>;
+}): void {
+  let html = "";
+  if (fiscalDoc.ticket_html_b64) {
+    try {
+      html = decodeURIComponent(escape(atob(fiscalDoc.ticket_html_b64)));
+    } catch {
+      html = atob(fiscalDoc.ticket_html_b64);
+    }
+  } else {
+    const title = fiscalDoc.status === "contingency_retry"
+      ? "COMPROBANTE DE CONTINGENCIA (OFFLINE)"
+      : "COMPROBANTE ELECTRÓNICO";
+    const total = String((fiscalDoc.totals as Record<string, unknown> | undefined)?.grand_total ?? "0.00");
+    html = `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>
+<style>body{font-family:monospace;font-size:12px;width:72mm;margin:0 auto;padding:8px}h3,p{margin:4px 0;text-align:center}hr{border:none;border-top:1px dashed #000}</style>
+</head><body><h3>${title}</h3><p>No.: ${fiscalDoc.consecutive || "Pendiente"}</p>${fiscalDoc.fiscal_key ? `<p style="font-size:9px;word-break:break-all">${fiscalDoc.fiscal_key}</p>` : ""}<hr><p><strong>TOTAL: ${fiscalDoc.currency || ""} ${total}</strong></p></body></html>`;
+  }
+  const w = window.open("", "_blank", "width=380,height=640,scrollbars=yes,resizable=yes");
+  if (!w) {
+    alert("Permita las ventanas emergentes para imprimir el comprobante fiscal.");
+    return;
+  }
+  w.document.open();
+  w.document.write(html);
+  w.document.close();
+  w.onload = () => {
+    w.focus();
+    w.print();
+  };
+}

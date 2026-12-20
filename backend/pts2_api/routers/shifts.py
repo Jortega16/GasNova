@@ -76,11 +76,6 @@ def list_shifts(
             _ensure_opening_counters(db, active, client)
     except Exception:
         pass
-    finally:
-        try:
-            client.close()
-        except Exception:
-            pass
 
     shifts = db.query(Shift).order_by(Shift.created_at.desc()).all()
     return CommandResponse(data=[_serialize_shift(s) for s in shifts])
@@ -108,10 +103,7 @@ def capture_opening_counters(
             "captured": False,
             "message": "Ya existía snapshot de apertura",
         })
-    try:
-        snapshot = read_all_pump_counters(client, db)
-    finally:
-        client.close()
+    snapshot = read_all_pump_counters(client, db)
     shift.opening_counters = snapshot
     db.commit()
     db.refresh(shift)
@@ -150,10 +142,6 @@ def close_shift(
         )
 
     if not active_shift:
-        try:
-            client.close()
-        except Exception:
-            pass
         raise HTTPException(status_code=404, detail="No se encontró un turno activo para cerrar")
 
     # 1) Pendientes primero — no tocar PTS/BD si hay cobros pendientes
@@ -164,10 +152,6 @@ def close_shift(
         )
     ).all()
     if pending_transactions:
-        try:
-            client.close()
-        except Exception:
-            pass
         raise HTTPException(
             status_code=409,
             detail={
@@ -300,11 +284,6 @@ def close_shift(
             client.request_data("ShiftClose", None)
     except Exception:
         pass
-    finally:
-        try:
-            client.close()
-        except Exception:
-            pass
 
     return CommandResponse(data={
         "closed_shift": _serialize_shift(active_shift),
@@ -332,6 +311,54 @@ def close_shift(
             "opening_counters": next_shift.opening_counters,
         },
     })
+
+
+def _serialize_closure(c: ShiftClosure) -> dict[str, Any]:
+    return {
+        "id": c.id,
+        "shift_id": c.shift_id,
+        "operator_name": c.operator_name,
+        "opened_at": c.opened_at,
+        "closed_at": c.closed_at,
+        "total_sales": c.total_sales,
+        "total_volume": c.total_volume,
+        "transaction_count": c.transaction_count,
+        "fuel_breakdown": c.fuel_breakdown or [],
+        "payment_breakdown": c.payment_breakdown or [],
+        "pending_count": c.pending_count,
+        "closure_status": c.closure_status,
+        "counter_breakdown": c.counter_breakdown or [],
+    }
+
+
+@router.get("/closures", response_model=CommandResponse, summary="List past shift closures (reconciliation history)")
+def list_shift_closures(
+    limit: int = 50,
+    db: Session = Depends(get_db),
+) -> CommandResponse:
+    """Historial de cierres ya guardados — cada uno trae su `counter_breakdown`
+    (apertura/cierre/delta mecánico vs sistema) tal como se calculó al cerrar
+    ese turno, para poder revisarlo después sin depender del recibo impreso."""
+    rows = (
+        db.query(ShiftClosure)
+        .order_by(ShiftClosure.id.desc())
+        .limit(max(1, min(limit, 200)))
+        .all()
+    )
+    return CommandResponse(data=[_serialize_closure(c) for c in rows])
+
+
+@router.get("/{shift_id}/closure", response_model=CommandResponse, summary="Get the closure record for a specific shift")
+def get_shift_closure(shift_id: str, db: Session = Depends(get_db)) -> CommandResponse:
+    closure = (
+        db.query(ShiftClosure)
+        .filter(ShiftClosure.shift_id == shift_id)
+        .order_by(ShiftClosure.id.desc())
+        .first()
+    )
+    if not closure:
+        raise HTTPException(status_code=404, detail=f"No hay cierre registrado para el turno {shift_id}")
+    return CommandResponse(data=_serialize_closure(closure))
 
 
 @router.get("/{shift_id}/transactions", response_model=CommandResponse, summary="List transactions for a shift")

@@ -135,7 +135,7 @@ export default function Header({
           <Search className="absolute left-3 top-2.5 h-4 w-4 text-[#87a0cd]" />
           <input
             type="text"
-            placeholder="Buscar transacciones, bombas, alertas..."
+            placeholder="Buscar caras, combustible o estado..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full bg-[#1b365d]/50 border border-[#355e9e] rounded-md py-1.5 pl-9 pr-4 text-sm text-white placeholder-[#87a0cd] focus:outline-none focus:ring-2 focus:ring-[#93b9ff] transition-all"

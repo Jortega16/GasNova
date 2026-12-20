@@ -193,7 +193,7 @@ class ScheduledPriceCreate(ApiModel):
     id: str = Field(description="Identificador único de la programación (ej. SP-001).")
     date_time: str = Field(description="Fecha y hora de ejecución (formato: YYYY-MM-DD HH:MM).")
     fuel_type: str = Field(description="Tipo de combustible a actualizar.")
-    new_price: float = Field(gt=0, description="Nuevo precio por galón.")
+    new_price: float = Field(gt=0, description="Nuevo precio por litro (unidad canónica de API).")
 
 
 class ScheduledPriceResponse(ApiModel):
@@ -202,6 +202,8 @@ class ScheduledPriceResponse(ApiModel):
     fuel_type: str
     new_price: float
     status: str
+
+    results: dict[str, Any] | None = None
 
 
 class PumpAuthorizeBody(ApiModel):
@@ -218,6 +220,7 @@ class PumpActionBody(ApiModel):
 
 
 class PumpStatusItem(ApiModel):
+    native_unit: str | None = None
     """Estado real de una bomba devuelto por el PTS-2."""
     pump: int = Field(description="ID del surtidor.")
     status_type: str = Field(description="Tipo de estado jsonPTS (PumpIdleStatus, PumpFillingStatus, etc.).")

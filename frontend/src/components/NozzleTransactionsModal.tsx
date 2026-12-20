@@ -380,7 +380,7 @@ const NozzleTransactionsModal: React.FC<NozzleTransactionsModalProps> = ({
                         volumeGal: billingSuccessDoc.tx.volume,
                         unitPrice: unitPrice,
                         totalAmount: billingSuccessDoc.tx.amount,
-                        paymentType: billingSuccessDoc.type === 'factura' ? 'Factura' : 'Efectivo',
+                        paymentType: billingSuccessDoc.type === 'invoice' ? 'Factura' : 'Efectivo',
                         cashierName: currentUser?.name,
                         clientName: billingSuccessDoc.clientName,
                         clientRuc: billingSuccessDoc.clientRuc,

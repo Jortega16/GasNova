@@ -8,9 +8,11 @@ Covers the three-step process to map pumps (caras) and nozzles (mangueras):
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
+from sqlalchemy.orm import Session
+from ..database import get_db
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Path, Request, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from pts2_sdk import PTS2Client
@@ -22,7 +24,10 @@ router = APIRouter(prefix="/configuration", tags=["configuration"])
 
 
 def _close(client: PTS2Client) -> None:
-    client.close()
+    # `client` es el singleton compartido (`app.state.pts2_client`): cerrarlo
+    # aquí destruye el pool keep-alive TCP de `requests.Session` en cada
+    # request. Solo se cierra en shutdown (main.py) y refresh_pts2_client().
+    pass
 
 
 # ─── Schemas ────────────────────────────────────────────────────────────────
@@ -309,18 +314,17 @@ def set_fuel_grades_configuration(
 def set_fuel_grades_prices(
     request: SetFuelGradesPricesRequest,
     client: PTS2Client = Depends(get_pts2_client),
+    db: Session = Depends(get_db),
 ) -> CommandResponse:
+    from ..price_service import apply_grade_price
+    results = {}
     try:
-        payload = {
-            "FuelGradesPrices": [
-                {"FuelGradeId": fp.fuel_grade_id, "Price": fp.price}
-                for fp in request.fuel_grades_prices
-            ]
-        }
-        data = client.request_data("SetFuelGradesPrices", payload)
-        return CommandResponse(data=data)
+        for item in request.fuel_grades_prices:
+            results[str(item.fuel_grade_id)] = apply_grade_price(client, db, item.fuel_grade_id, item.price)
+        return CommandResponse(data=results)
     finally:
         _close(client)
+
 
 
 @router.put(
@@ -524,6 +528,39 @@ class SetRemoteServerConnectionRequest(BaseModel):
         return value
 
 
+class SetRemoteServerHttpPushRequest(BaseModel):
+    ip_address: str | None = Field(
+        default=None,
+        description="IP de este servidor GasNova (adonde el PTS-2 debe mandar los POST). Igual que en /connection.",
+    )
+    domain_name: str | None = Field(
+        default=None,
+        description="Dominio de este servidor, en vez de IP fija. Igual que en /connection.",
+    )
+    port: int = Field(
+        ge=1, le=65535,
+        description="'Port': puerto HTTP donde el PTS-2 debe mandar los POST de cada evento.",
+    )
+    uri: str = Field(
+        default="/pts-push",
+        description=(
+            "Ruta a la que el PTS-2 debe mandar TODOS los Upload* (venta, alerta, "
+            "medición de tanque, estado, etc.) — un solo receptor basta, el paquete "
+            "ya trae su propio 'Type'. Coincide con POST /pts-push del backend."
+        ),
+    )
+
+    @field_validator("ip_address")
+    @classmethod
+    def _validate_ip(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        parts = value.split(".")
+        if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+            raise ValueError("ip_address debe tener formato 'a.b.c.d' con octetos 0-255")
+        return value
+
+
 @router.get(
     "/remote-server",
     response_model=CommandResponse,
@@ -608,6 +645,20 @@ def set_remote_server_connection(
         payload["WebsocketsUri"] = request.websockets_uri
         payload["UseWebsocketsCommunication"] = request.use_websockets_communication
 
+        # Apaga explícitamente el modo HTTP push (no solo activa WebSockets):
+        # se comprobó en campo que dejar los flags Upload*=true de una
+        # aplicación anterior del modo HTTP (aunque sea con URI vacía)
+        # confunde al PTS-2 y le impide aceptar el WebSocket entrante, incluso
+        # con UseWebsocketsCommunication=true — el equipo se queda sin
+        # reconectar indefinidamente hasta apagar esos flags a mano.
+        if request.use_websockets_communication:
+            for key in (
+                "UploadPumpTransactions", "UploadTankMeasurements", "UploadInTankDeliveries",
+                "UploadGpsRecords", "UploadAlertRecords", "UploadPayments", "UploadShifts",
+                "UploadConfiguration", "UploadStatus", "RequestTagsInformation",
+            ):
+                payload[key] = False
+
         client.request_data("SetRemoteServerConfiguration", payload)
         verify = client.request_data("GetRemoteServerConfiguration", None)
         return CommandResponse(data={
@@ -626,3 +677,97 @@ def set_remote_server_connection(
         })
     finally:
         _close(client)
+
+
+@router.put(
+    "/remote-server/http-push",
+    response_model=CommandResponse,
+    summary="Cambiar el canal de eventos del PTS-2 a HTTP push (en vez de WebSocket)",
+    description=(
+        "Alternativa a /remote-server/connection: en vez de que el PTS-2 mantenga un "
+        "WebSocket abierto, manda cada evento (venta, alerta, medición de tanque, "
+        "estado, etc.) como un POST HTTP independiente a la URI indicada — sin "
+        "conexión persistente que mantener, a cambio de un poco más de overhead por "
+        "evento (handshake HTTP en cada uno). Apaga 'UseWebsocketsCommunication' y "
+        "activa 'ProtocolType=HTTP' + todos los flags Upload*/Upload*Uri apuntando al "
+        "mismo receptor (POST /pts-push del backend). Read-merge-write igual que los "
+        "demás endpoints de esta sección — no toca el resto de la configuración."
+    ),
+)
+def set_remote_server_http_push(
+    request: SetRemoteServerHttpPushRequest,
+    client: PTS2Client = Depends(get_pts2_client),
+) -> CommandResponse:
+    try:
+        current = client.request_data("GetRemoteServerConfiguration", None)
+        payload: dict[str, Any] = dict(current) if isinstance(current, dict) else {}
+
+        if request.domain_name:
+            payload["DomainName"] = request.domain_name
+            payload["IpAddress"] = [0, 0, 0, 0]
+        elif request.ip_address:
+            payload["IpAddress"] = [int(p) for p in request.ip_address.split(".")]
+            payload["DomainName"] = ""
+
+        payload["Port"] = request.port
+        payload["ProtocolType"] = "HTTP"
+        payload["UseWebsocketsCommunication"] = False
+
+        payload["UploadPumpTransactions"] = True
+        payload["UploadPumpTransactionsUri"] = request.uri
+        payload["UploadTankMeasurements"] = True
+        payload["UploadTankMeasurementsUri"] = request.uri
+        payload["UploadInTankDeliveries"] = True
+        payload["UploadInTankDeliveriesUri"] = request.uri
+        payload["UploadAlertRecords"] = True
+        payload["UploadAlertRecordsUri"] = request.uri
+        payload["UploadStatus"] = True
+        payload["UploadStatusUri"] = request.uri
+        # Piso del protocolo: 1s. Solo lo fija si no había ya un valor válido.
+        if not payload.get("UploadStatusRequestsPeriodSeconds"):
+            payload["UploadStatusRequestsPeriodSeconds"] = 1
+
+        client.request_data("SetRemoteServerConfiguration", payload)
+        verify = client.request_data("GetRemoteServerConfiguration", None)
+        return CommandResponse(data={
+            "applied": {
+                "ip_address": request.ip_address,
+                "domain_name": request.domain_name,
+                "port": request.port,
+                "uri": request.uri,
+            },
+            "is_upload_successful": (
+                verify.get("IsUploadSuccessful") if isinstance(verify, dict) else None
+            ),
+        })
+    finally:
+        _close(client)
+
+
+class AutomaticOperationRequest(BaseModel):
+    # Require both choices at the API boundary to prevent accidental inheritance.
+    state: Literal["On", "Off"]
+    auto_close_transaction: Literal["On", "Off"]
+    model_config = {"extra": "forbid"}
+
+
+def require_automatic_operation_manager(request: Request) -> None:
+    if getattr(request.state, "user", {}).get("role") not in ("Admin", "Manager"):
+        raise HTTPException(403, "Se requiere Admin o Manager para configurar operación automática")
+
+
+@router.get("/pumps/{pump_id}/automatic-operation", response_model=CommandResponse,
+            summary="Consultar autorización y cierre automáticos de una bomba")
+def get_automatic_operation(pump_id: int = Path(ge=1, le=100),
+                            client: PTS2Client = Depends(get_pts2_client)) -> CommandResponse:
+    return CommandResponse(data=client.pumps.get_automatic_operation(pump_id).to_dict())
+
+
+@router.put("/pumps/{pump_id}/automatic-operation", response_model=CommandResponse,
+            dependencies=[Depends(require_automatic_operation_manager)],
+            summary="Configurar y verificar operación automática de una bomba",
+            description="Aplica ambos estados y verifica mediante lectura. No configura respaldo por desconexión ni timeout de cierre.")
+def set_automatic_operation(body: AutomaticOperationRequest, pump_id: int = Path(ge=1, le=100),
+                            client: PTS2Client = Depends(get_pts2_client)) -> CommandResponse:
+    result = client.pumps.set_automatic_operation(pump_id, body.state, body.auto_close_transaction)
+    return CommandResponse(data=result.to_dict())

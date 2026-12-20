@@ -53,6 +53,8 @@ class PTS2Response(JsonPTSModel):
     def from_payload(cls, payload: Mapping[str, Any]) -> "PTS2Response":
         if not isinstance(payload, Mapping):
             raise PTS2ProtocolError("jsonPTS response must be a JSON object")
+        if payload.get("Protocol") != "jsonPTS" or payload.get("Error") is True:
+            raise PTS2ProtocolError("Invalid protocol or message-level error")
         if "Packets" not in payload:
             raise PTS2ProtocolError("jsonPTS response does not contain Packets")
         try:

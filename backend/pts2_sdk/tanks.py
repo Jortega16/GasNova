@@ -28,16 +28,25 @@ class TanksAPI:
         return self._client.request_data("SetTanksConfiguration", data)
 
     def get_tank_volume_for_height(self, tank_id: int, height: float) -> Any:
-        return self._client.request_data("ProbeGetTankVolumeForHeight", {"Tank": tank_id, "Height": height})
+        from .exceptions import PTS2ValidationError
+        if not 1 <= tank_id <= 20 or isinstance(height, bool) or height < 0 or int(height) != height:
+            raise PTS2ValidationError("Probe must be 1..20 and Height a nonnegative integer in mm")
+        return self._client.request_data("ProbeGetTankVolumeForHeight", {"Probe": tank_id, "Height": int(height)})
 
     def get_calibration_chart(self, tank_id: int) -> Any:
-        data = self._client.request_data("GetTanksConfiguration", {"Tank": tank_id})
-        records = self._extract_records(data, ("Tanks", "Configuration", "Records"))
-        for record in records:
-            tank_value = record.get("Tank") or record.get("TankId") or record.get("TankID")
-            if tank_value is None or int(tank_value) == int(tank_id):
-                return record.get("CalibrationChart") or record.get("Chart") or record.get("Calibration")
-        return None
+        from .exceptions import PTS2ProtocolError
+        total = self._client.request_data("ProbeGetTankCalibrationChartTotalRecordsNumber", {"Probe": tank_id})["TotalNumber"]
+        records = []
+        while len(records) < total:
+            count = min(100, total - len(records))
+            data = self._client.request_data("ProbeGetTankCalibrationChartRecordsList", {"Probe": tank_id, "StartNumber": len(records) + 1, "TotalNumber": count})
+            if isinstance(data, list):
+                data = next((item for item in data if item.get("Probe") == tank_id), {})
+            chunk = data.get("Records", [])
+            if not chunk or len(chunk) > count:
+                raise PTS2ProtocolError("Incomplete calibration chart response")
+            records.extend(chunk)
+        return records
 
     @staticmethod
     def _extract_records(data: Any, keys: tuple[str, ...]) -> list[Mapping[str, Any]]:

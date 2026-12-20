@@ -36,6 +36,14 @@ class NetworkSettings(JsonPTSModel):
             return ":".join(f"{int(part):02x}" for part in value)
         return value
 
+    def to_dict(self):
+        import ipaddress
+        data = super().to_dict()
+        for key in ("IpAddress", "Gateway", "Dns1", "Dns2", "Netmask"):
+            if key in data:
+                data["NetMask" if key == "Netmask" else key] = list(ipaddress.IPv4Address(data.pop(key)).packed)
+        return data
+
 
 class ConfigurationIdentifier(JsonPTSModel):
     identifier: str | None = Field(

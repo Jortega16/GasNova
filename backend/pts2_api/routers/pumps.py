@@ -39,7 +39,8 @@ from ..volume_utils import derive_volume, is_zero_sale, resolve_unit_price
 router = APIRouter(prefix="/pumps", tags=["pumps"])
 
 # Número de bombas a consultar (se puede configurar en settings más adelante)
-_DEFAULT_PUMP_COUNT = 8
+_DEFAULT_PUMP_COUNT = 25
+_MAX_DISPENSER_COUNT = 25
 
 # Serializa capture_pending_transaction_from_pts() por bomba: el controlador
 # PTS-2 (servidor HTTP embebido) se satura cuando le llegan varias
@@ -65,7 +66,10 @@ def _get_capture_lock(pump_id: int) -> threading.Lock:
 
 
 def _close(client: PTS2Client) -> None:
-    client.close()
+    # `client` es el singleton compartido (`app.state.pts2_client`): cerrarlo
+    # aquí destruye el pool keep-alive TCP de `requests.Session` en cada
+    # request. Solo se cierra en shutdown (main.py) y refresh_pts2_client().
+    pass
 
 
 @router.get(
@@ -77,6 +81,7 @@ def _close(client: PTS2Client) -> None:
 def get_all_pumps_status(
     pump_count: int = _DEFAULT_PUMP_COUNT,
     client: PTS2Client = Depends(get_pts2_client),
+    db: Session = Depends(get_db),
 ) -> PumpsStatusAllResponse:
     """Consulta PumpGetStatus para todas las bombas y devuelve la lista de estados mapeados."""
     from pts2_sdk.models.packets import Packet
@@ -94,7 +99,6 @@ def get_all_pumps_status(
         packet_map = {p.id: p for p in response.packets}
     except Exception as exc:
         # If the whole request fails, return all pumps as offline
-        client.close()
         return PumpsStatusAllResponse(
             pumps=[
                 PumpStatusItem(
@@ -105,8 +109,6 @@ def get_all_pumps_status(
                 for pump_id in range(1, pump_count + 1)
             ]
         )
-    finally:
-        client.close()
 
     for pump_id in range(1, pump_count + 1):
         packet = packet_map.get(pump_id)
@@ -146,20 +148,31 @@ def get_all_pumps_status(
             volume=data.get("Volume"),
             amount=data.get("Amount"),
             transaction=data.get("Transaction"),
+            fuel_grade_id=data.get("FuelGradeId"),
+            fuel_grade_name=data.get("FuelGradeName"),
+            price=active_price,
+            last_volume=data.get("LastVolume"),
+            last_amount=data.get("LastAmount"),
+            last_transaction=data.get("LastTransaction"),
+            from_push=False,
         )
 
+        from ..ingestion import factor, unit_for
+        unit = unit_for(db, pump_id)
+        conversion = factor(unit) if unit else None
         results.append(PumpStatusItem(
+            native_unit=unit,
             pump=pump_id,
             status_type=status_type,
             nozzle=active_nozzle,
             fuel_grade_id=data.get("FuelGradeId"),
             fuel_grade_name=data.get("FuelGradeName"),
-            volume=data.get("Volume"),
+            volume=data.get("Volume", 0) * conversion if conversion and data.get("Volume") is not None else None,
             amount=data.get("Amount"),
-            price=active_price,
+            price=active_price / conversion if conversion and active_price is not None else None,
             transaction=data.get("Transaction"),
-            nozzle_prices=nozzle_prices,
-            last_volume=data.get("LastVolume"),
+            nozzle_prices=[v / conversion for v in nozzle_prices] if conversion and nozzle_prices else None,
+            last_volume=data.get("LastVolume", 0) * conversion if conversion and data.get("LastVolume") is not None else None,
             last_amount=data.get("LastAmount"),
             last_transaction=data.get("LastTransaction"),
         ))
@@ -217,8 +230,12 @@ def authorize(
             pts_data["Type"] = request.type
         if request.dose is not None:
             pts_data["Dose"] = request.dose
+            if request.type == "Volume":
+                from ..ingestion import factor, unit_for
+                pts_data["Dose"] /= factor(unit_for(db, pump_id))
         if request.price is not None:
-            pts_data["Price"] = request.price
+            from ..ingestion import factor, unit_for
+            pts_data["Price"] = request.price * factor(unit_for(db, pump_id))
         if request.tag is not None:
             pts_data["Tag"] = request.tag
         if request.auto_close_transaction:
@@ -228,6 +245,11 @@ def authorize(
             data = client.pumps.authorize_free(pump_id, nozzle=request.nozzle)
         else:
             data = client.request_data("PumpAuthorize", pts_data)
+        try:
+            from ..ingestion import remember_authorization
+            remember_authorization(db, client, pump_id, shift_at_auth)
+        except Exception:
+            db.rollback()
         # Recién aquí, con el PTS-2 confirmando que aceptó — reiniciar el
         # fill_cycle antes (como estaba) borraba el fill_seen/peak_volume ya
         # acumulados de un despacho REAL en curso cada vez que un intento
@@ -385,52 +407,18 @@ def totals(
     description="Obtiene los precios configurados para el surtidor especificado.",
 )
 def prices(
-    pump_id: int = Path(ge=1, description="ID del surtidor cuyos precios se consultan."),
+    pump_id: int = Path(ge=1),
     client: PTS2Client = Depends(get_pts2_client),
     db: Session = Depends(get_db),
 ) -> CommandResponse:
-    """Recupera los precios actuales del surtidor."""
-    # El sondeo periódico de /pumps/status-all ya reporta NozzlePrices por
-    # bomba, así que si tenemos un valor reciente en caché lo devolvemos de
-    # inmediato en vez de bloquear esperando un round-trip nuevo al PTS-2.
-    cached_prices = live_state.get_nozzle_prices(pump_id)
-    if cached_prices is not None:
-        try:
-            return CommandResponse(data={
-                "Pump": pump_id,
-                "NozzlePrices": cached_prices,
-                "_source": "live_cache",
-            })
-        finally:
-            _close(client)
-
-    try:
-        try:
-            return CommandResponse(data=client.pumps.get_prices(pump_id))
-        except Exception:
-            # Fallback local cuando el PTS-2 no está disponible.
-            # Devuelve NozzlePrices en el mismo formato que PumpPrices response del protocolo jsonPTS.
-            from ..models import SystemSetting
-            settings_map: dict[str, float] = {}
-            for s in db.query(SystemSetting).all():
-                try:
-                    settings_map[s.key] = float(s.value)
-                except (ValueError, TypeError):
-                    pass
-
-            nozzle_prices = [
-                settings_map.get("price_regular_unleaded", 4.19),
-                settings_map.get("price_premium_unleaded", 4.69),
-                settings_map.get("price_diesel", 4.49),
-                settings_map.get("price_kerosene", 3.89),
-            ]
-            return CommandResponse(data={
-                "Pump": pump_id,
-                "NozzlePrices": nozzle_prices,
-                "_source": "local_fallback",
-            })
-    finally:
-        _close(client)
+    from ..ingestion import factor, unit_for
+    unit = unit_for(db, pump_id)
+    if not unit:
+        raise HTTPException(409, "Confirme la unidad nativa del equipo")
+    cached = live_state.get_nozzle_prices(pump_id)
+    values = cached if cached is not None else client.pumps.get_prices(pump_id)["NozzlePrices"]
+    return CommandResponse(data={"Pump": pump_id, "NozzlePrices": [v / factor(unit) for v in values],
+                                 "_source": "live_cache" if cached is not None else "controller", "unit": "L"})
 
 
 @router.put(
@@ -443,12 +431,13 @@ def set_prices(
     request: SetPricesRequest,
     pump_id: int = Path(ge=1, description="ID del surtidor para el que se actualizan los precios."),
     client: PTS2Client = Depends(get_pts2_client),
+    db: Session = Depends(get_db),
 ) -> CommandResponse:
     """Actualiza los precios del surtidor en el controlador PTS-2."""
     try:
         try:
-            prices_payload = [item.model_dump(by_alias=True) for item in request.prices]
-            return CommandResponse(data=client.pumps.set_prices(pump_id, prices_payload))
+            from ..price_service import set_nozzle_prices
+            return CommandResponse(data=set_nozzle_prices(client, db, pump_id, {item.nozzle: item.price for item in request.prices}))
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -612,6 +601,7 @@ def create_transaction(
 def pump_authorize(
     body: PumpAuthorizeBody,
     client: PTS2Client = Depends(get_pts2_client),
+    db: Session = Depends(get_db),
 ) -> CommandResponse:
     """Autoriza un surtidor utilizando la estructura del cuerpo de la petición."""
     data: dict[str, Any] = {
@@ -621,9 +611,11 @@ def pump_authorize(
     if body.nozzle is not None:
         data["Nozzle"] = body.nozzle
     if body.dose is not None:
-        data["Dose"] = body.dose
+        from ..ingestion import factor, unit_for
+        data["Dose"] = body.dose / factor(unit_for(db, body.pump)) if body.type == "Volume" else body.dose
     if body.price is not None:
-        data["Price"] = body.price
+        from ..ingestion import factor, unit_for
+        data["Price"] = body.price * factor(unit_for(db, body.pump))
     if body.tag is not None:
         data["Tag"] = body.tag
 
@@ -816,9 +808,9 @@ class NozzleMappingItem(BaseModel):
 
 
 class LocalPumpConfigCreate(BaseModel):
-    pumpId: int
+    pumpId: int = Field(ge=1, le=_MAX_DISPENSER_COUNT)
     name: str
-    nozzlesCount: int = 1
+    nozzlesCount: int = Field(default=1, ge=1, le=6)
     nozzles: list[NozzleMappingItem] | None = None
 
 
@@ -872,7 +864,7 @@ def save_local_pump_configuration(
 
 
 class LocalPumpsReplaceRequest(BaseModel):
-    pumps: list[LocalPumpConfigCreate]
+    pumps: list[LocalPumpConfigCreate] = Field(max_length=_MAX_DISPENSER_COUNT)
 
 
 @router.put(
@@ -890,6 +882,10 @@ def replace_local_pumps_configuration(
 ) -> CommandResponse:
     """Borra el mapeo previo y guarda solo el importado (reemplazo atómico)."""
     from sqlalchemy.orm.attributes import flag_modified
+
+    pump_ids = [item.pumpId for item in request.pumps]
+    if len(pump_ids) != len(set(pump_ids)):
+        raise HTTPException(status_code=422, detail="No se permiten IDs de cara duplicados")
 
     # 1) Quitar mapeo anterior por completo
     db.query(PumpConfiguration).delete(synchronize_session=False)
@@ -1010,95 +1006,22 @@ def capture_pending_transaction_from_pts(
         try:
             transaction = client.pumps.get_transaction_information(pump_id)
             data = transaction.model_dump(by_alias=True, exclude_none=True)
+            identifier = client.request_data("GetUniqueIdentifier")
+            controller_id = identifier.get("Id") or identifier.get("ID")
+            if not controller_id:
+                raise HTTPException(502, "No se pudo identificar el controlador")
         finally:
             _close(client)
 
-        trx_id = str(
-            data.get("Transaction")
-            or data.get("TransactionId")
-            or data.get("LastTransaction")
-            or f"{pump_id}-{data.get('DateTime') or data.get('LastDateTime') or 'pending'}"
-        )
-
-        # No hubo despacho real (manguera levantada y colgada sin surtir combustible):
-        # no crear una "venta" fantasma. GetTransactionInformation a menudo devuelve
-        # la trx ANTERIOR (LastVolume/LastAmount), así que también exigimos pico de
-        # Filling observado desde la última autorización.
-        captured_volume = float(data.get("Volume") or data.get("LastVolume") or 0)
-        captured_amount = float(data.get("Amount") or data.get("LastAmount") or 0)
-        fill = live_state.get_fill_cycle(pump_id)
-        no_live_fill = not fill.get("fill_seen") and float(fill.get("peak_volume") or 0) <= 0 and float(fill.get("peak_amount") or 0) <= 0
-        if (captured_volume <= 0 and captured_amount <= 0) or no_live_fill:
-            live_state.reset_fill_cycle(pump_id)
-            return CommandResponse(data={
-                "created": False,
-                "skipped": True,
-                "message": "Sin despacho real (solo levantó/bajó manguera) — no se registró como venta.",
-                "trx_id": trx_id,
-                "volume": 0.0,
-                "amount": 0.0,
-            })
-
-        # Preferir pico live si GetTransactionInformation trajo totales viejos
-        peak_vol = float(fill.get("peak_volume") or 0)
-        peak_amt = float(fill.get("peak_amount") or 0)
-        if peak_vol > 0:
-            captured_volume = peak_vol
-        if peak_amt > 0:
-            captured_amount = peak_amt
-
-        # Si el PTS solo mandó monto (Volume=0), derivar litraje con precio unitario
-        unit_price = resolve_unit_price(data)
-        if unit_price is None:
-            snap = live_state.get_all_pumps(max_age_seconds=60.0).get(pump_id) or {}
-            prices = snap.get("nozzle_prices") or []
-            nz = data.get("Nozzle") or data.get("LastNozzle") or snap.get("nozzle")
-            try:
-                nz_i = int(nz) if nz is not None else 0
-            except (TypeError, ValueError):
-                nz_i = 0
-            if nz_i > 0 and prices and 0 <= (nz_i - 1) < len(prices):
-                unit_price = float(prices[nz_i - 1] or 0) or None
-        captured_volume = derive_volume(captured_volume, captured_amount, unit_price)
-
-        # Tras derivar: aún sin monto o volumen → no crear venta $0.00
-        if is_zero_sale(captured_volume, captured_amount):
-            live_state.reset_fill_cycle(pump_id)
-            return CommandResponse(data={
-                "created": False,
-                "skipped": True,
-                "message": "Sin despacho real (monto o volumen en cero) — no se registró como venta.",
-                "trx_id": trx_id,
-                "volume": float(captured_volume or 0),
-                "amount": float(captured_amount or 0),
-            })
-
-        # Recupera el shift capturado en el momento de la autorización (gap #4).
-        auth_shifts: dict = getattr(req.app.state, "pump_auth_shifts", {})
-        auth_shift_id: str | None = auth_shifts.pop(pump_id, None)
-        req.app.state.pump_auth_shifts = auth_shifts
-
-        pending, created = upsert_pending_transaction(
-            db,
-            pump_id=pump_id,
-            trx_id=trx_id,
-            nozzle=data.get("Nozzle") or data.get("LastNozzle"),
-            volume=captured_volume,
-            amount=captured_amount,
-            fuel_type=data.get("FuelGradeName") or data.get("Product") or data.get("LastFuelGradeName"),
-            pts_transaction_id=trx_id,
-            raw_payload=data,
-            started_at=data.get("DateTimeStart") or data.get("DateTime"),
-            completed_at=data.get("DateTimeEnd") or data.get("LastDateTime"),
-            station_code=str(data.get("Station") or data.get("StationCode") or "") or None,
-            pos_terminal_code=str(data.get("Terminal") or data.get("PosTerminalCode") or "") or None,
-            shift_id=auth_shift_id,
-        )
-        live_state.reset_fill_cycle(pump_id)
-        response = serialize_pending_transaction(pending)
-        response["created"] = created
-        response["source"] = "PTS-2"
-        return CommandResponse(data=response)
+        from ..ingestion import ingest
+        shifts = getattr(req.app.state, "pump_auth_shifts", {})
+        event = ingest(db, controller_id, {"Type": "UploadPumpTransaction", "Data": data},
+                       shift_id=shifts.get(pump_id), source="capture")
+        if event.status == "Persisted":
+            shifts.pop(pump_id, None)
+        pending = db.query(PendingTransaction).filter_by(sale_key=event.sale_key).first() if event.sale_key else None
+        return CommandResponse(data={**(serialize_pending_transaction(pending) if pending else {}),
+                                     "event_id": event.id, "status": event.status, "reason": event.reason})
 
 
 @router.post(
@@ -1125,6 +1048,8 @@ def process_pending_transaction(
             payment_reference=request.payment_reference,
             cashier_name=request.cashier_name,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1154,6 +1079,8 @@ def delete_pending_transaction(
             status="Completed",
             document_type="Bajada",
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1192,3 +1119,27 @@ def get_pump_counters(
         })
     finally:
         _close(client)
+
+
+@router.get(
+    "/{pump_id}/last-saved-totals", response_model=CommandResponse,
+    summary="Consultar totalizadores guardados en el PTS-2",
+    description=("Una sola consulta PumpGetLastSavedTotals para todas las mangueras. "
+                 "Requiere lectura automática de totalizadores ya configurada en el PTS-2. "
+                 "No activa parámetros ni fuerza una lectura del surtidor. Volume y Amount "
+                 "son valores nativos; queried_at indica la consulta, no la medición."),
+)
+def get_last_saved_totals(
+    pump_id: int = Path(ge=1, le=100),
+    client: PTS2Client = Depends(get_pts2_client),
+    db: Session = Depends(get_db),
+) -> CommandResponse:
+    from datetime import datetime, timezone
+    from ..ingestion import unit_for
+    totals = client.pumps.get_last_saved_totals(pump_id)
+    return CommandResponse(data={
+        **totals.to_dict(),
+        "source": "PumpGetLastSavedTotals",
+        "native_unit": unit_for(db, pump_id),
+        "queried_at": datetime.now(timezone.utc).isoformat(),
+    })

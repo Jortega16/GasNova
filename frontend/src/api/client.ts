@@ -1,4 +1,8 @@
+import type { Transaction, UserProfile } from "../types";
 import type {
+  PumpLastSavedTotals,
+  PumpAutomaticOperation,
+  AutomaticOperationState,
   BackendPumpStatus,
   BackendPriceItem,
   BackendTankMeasurement,
@@ -12,6 +16,12 @@ import type {
   CreateUserParams,
   ScheduledPriceCreateParams,
   PendingTransactionProcessParams,
+  ShiftClosureRecord,
+  BillingConfig,
+  FuelFiscalMappingItem,
+  CustomerLookupResult,
+  FiscalDocumentRecord,
+  EmitFiscalPayload,
 } from "./types";
 import { getPrintStationId } from "../printStation";
 import { getAuthToken, clearAuthSession, notifyUnauthorized } from "../auth";
@@ -33,7 +43,7 @@ const getApiBaseUrl = (): string => {
 
 const API_BASE_URL = getApiBaseUrl();
 
-async function apiFetch<T>(
+export async function apiFetch<T>(
   path: string,
   options?: RequestInit,
 ): Promise<BackendApiResponse<T>> {
@@ -76,6 +86,21 @@ async function apiFetch<T>(
 }
 
 export const api = {
+  async getPumpLastSavedTotals(pumpId: number): Promise<BackendApiResponse<PumpLastSavedTotals>> {
+    return apiFetch(`pumps/${pumpId}/last-saved-totals`);
+  },
+
+  async getPumpAutomaticOperation(pumpId: number): Promise<BackendApiResponse<PumpAutomaticOperation>> {
+    return apiFetch(`configuration/pumps/${pumpId}/automatic-operation`);
+  },
+
+  async setPumpAutomaticOperation(pumpId: number, state: AutomaticOperationState, autoClose: AutomaticOperationState): Promise<BackendApiResponse<PumpAutomaticOperation>> {
+    return apiFetch(`configuration/pumps/${pumpId}/automatic-operation`, {
+      method: 'PUT',
+      body: JSON.stringify({ state, auto_close_transaction: autoClose }),
+    });
+  },
+
   async checkHealth(): Promise<boolean> {
     const res = await apiFetch<{ ok: boolean }>("health");
     return !!(res.ok && res.data?.ok);
@@ -96,7 +121,7 @@ export const api = {
   },
 
   /** Commit de git y fecha de build de la imagen del backend que está corriendo ahora. */
-  async getVersion(): Promise<BackendApiResponse<{ commit: string; built_at: string }>> {
+  async getVersion(): Promise<BackendApiResponse<{ version: string; commit: string; built_at: string }>> {
     return apiFetch("version");
   },
 
@@ -108,7 +133,7 @@ export const api = {
   },
 
   async getAllPumpsStatus(
-    pumpCount: number = 8,
+    pumpCount: number = 25,
   ): Promise<{
     ok: boolean;
     pumps?: BackendPumpStatusItem[];
@@ -121,7 +146,7 @@ export const api = {
   },
 
   async getLiveState(
-    pumpCount: number = 8,
+    pumpCount: number = 25,
   ): Promise<{
     ok: boolean;
     pumps?: BackendPumpStatusItem[];
@@ -302,13 +327,13 @@ export const api = {
     return apiFetch<unknown[]>("tanks/db-configuration");
   },
 
-  async getUsers(): Promise<BackendApiResponse<unknown[]>> {
-    return apiFetch<unknown[]>("users");
+  async getUsers(): Promise<BackendApiResponse<UserProfile[]>> {
+    return apiFetch<UserProfile[]>("users");
   },
 
   async createUser(
     user: CreateUserParams,
-  ): Promise<BackendApiResponse> {
+  ): Promise<BackendApiResponse<UserProfile>> {
     return apiFetch("users", {
       method: "POST",
       body: JSON.stringify(user),
@@ -322,7 +347,7 @@ export const api = {
   async verifyUserPin(
     username: string,
     pin: string,
-  ): Promise<BackendApiResponse> {
+  ): Promise<BackendApiResponse<UserProfile & { token?: string }>> {
     return apiFetch("users/login", {
       method: "POST",
       body: JSON.stringify({ username, pin }),
@@ -363,11 +388,22 @@ export const api = {
     });
   },
 
-  async getShifts(): Promise<BackendApiResponse<unknown[]>> {
-    return apiFetch<unknown[]>("shifts");
+  async getShifts(): Promise<BackendApiResponse<{shift_id: string; operator_name: string; start_time: string; status: string; opening_counters?: unknown[]}[]>> {
+    return apiFetch("shifts");
   },
 
-  async getSystemSettings(): Promise<BackendApiResponse> {
+  /** Historial de cierres ya guardados — cada uno trae su counter_breakdown
+   * (apertura/cierre/delta mecánico vs sistema) calculado al momento del
+   * cierre, para poder revisarlo después sin depender del recibo impreso. */
+  async getShiftClosures(limit: number = 50): Promise<BackendApiResponse<ShiftClosureRecord[]>> {
+    return apiFetch<ShiftClosureRecord[]>(`shifts/closures?limit=${limit}`);
+  },
+
+  async getShiftClosure(shiftId: string): Promise<BackendApiResponse<ShiftClosureRecord>> {
+    return apiFetch<ShiftClosureRecord>(`shifts/${encodeURIComponent(shiftId)}/closure`);
+  },
+
+  async getSystemSettings(): Promise<BackendApiResponse<Record<string, string>>> {
     return apiFetch("settings");
   },
 
@@ -404,8 +440,8 @@ export const api = {
 
   async getShiftTransactions(
     shiftId: string,
-  ): Promise<BackendApiResponse<unknown[]>> {
-    return apiFetch<unknown[]>(`shifts/${shiftId}/transactions`);
+  ): Promise<BackendApiResponse<Transaction[]>> {
+    return apiFetch<Transaction[]>(`shifts/${shiftId}/transactions`);
   },
 
   async printReceipt(
@@ -589,6 +625,25 @@ export const api = {
         websockets_port: params.websocketsPort,
         websockets_uri: params.websocketsUri || "ptsWebSocket",
         use_websockets_communication: params.useWebsocketsCommunication ?? true,
+      }),
+    });
+  },
+
+  /** Alternativa a setRemoteServerConnection: el PTS-2 manda cada evento por un
+   * POST HTTP independiente a esta URI (/pts-push) en vez de mantener un WebSocket. */
+  async setRemoteServerHttpPush(params: {
+    ipAddress?: string;
+    domainName?: string;
+    port: number;
+    uri?: string;
+  }): Promise<BackendApiResponse> {
+    return apiFetch("configuration/remote-server/http-push", {
+      method: "PUT",
+      body: JSON.stringify({
+        ip_address: params.ipAddress || undefined,
+        domain_name: params.domainName || undefined,
+        port: params.port,
+        uri: params.uri || "/pts-push",
       }),
     });
   },
@@ -788,6 +843,127 @@ export const api = {
     const qs = params.toString();
     return apiFetch(`sync/pump-transactions${qs ? `?${qs}` : ""}`, {
       method: "POST",
+    });
+  },
+
+  // ── Facturación Electrónica (FacturacionOrba CR / PE) ────────────────────
+
+  async getBillingConfig(): Promise<BackendApiResponse<BillingConfig>> {
+    return apiFetch<BillingConfig>("billing/config");
+  },
+
+  async updateBillingConfig(payload: {
+    enabled?: boolean;
+    base_url?: string;
+    api_key?: string;
+    country_code?: "CR" | "PE";
+    es_prueba?: boolean;
+    default_serie?: string;
+    currency?: string;
+    auto_emit?: boolean;
+    auto_print?: boolean;
+    fuel_mappings?: FuelFiscalMappingItem[];
+  }): Promise<BackendApiResponse<BillingConfig>> {
+    return apiFetch<BillingConfig>("billing/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async syncOrbaProfile(overwriteMappings = false): Promise<BackendApiResponse<BillingConfig>> {
+    return apiFetch<BillingConfig>(`billing/sync-profile?overwrite_mappings=${overwriteMappings}`, {
+      method: "POST",
+    });
+  },
+
+  async lookupBillingCustomer(identification: string): Promise<BackendApiResponse<CustomerLookupResult>> {
+    return apiFetch<CustomerLookupResult>(
+      `billing/customers/lookup?identification=${encodeURIComponent(identification.trim())}`,
+    );
+  },
+
+  async emitFiscalDocument(payload: EmitFiscalPayload): Promise<
+    BackendApiResponse<FiscalDocumentRecord> & {
+      contingency?: boolean;
+      replay?: boolean;
+      print_result?: { ok: boolean; message: string; printer?: string | null } | null;
+    }
+  > {
+    return apiFetch<FiscalDocumentRecord>("billing/emit", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }) as Promise<
+      BackendApiResponse<FiscalDocumentRecord> & {
+        contingency?: boolean;
+        replay?: boolean;
+        print_result?: { ok: boolean; message: string; printer?: string | null } | null;
+      }
+    >;
+  },
+
+  async listFiscalDocuments(params?: {
+    shift_id?: string;
+    status?: string;
+    search?: string;
+    limit?: number;
+  }): Promise<BackendApiResponse<FiscalDocumentRecord[]>> {
+    const qs = new URLSearchParams();
+    if (params?.shift_id) qs.set("shift_id", params.shift_id);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.search) qs.set("search", params.search);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return apiFetch<FiscalDocumentRecord[]>(`billing/documents${q ? `?${q}` : ""}`);
+  },
+
+  async retryFiscalDocument(
+    docId: number,
+    payload?: {
+      receiver?: EmitFiscalPayload["receiver"];
+      vehicle_plate?: string;
+      print_receipt?: boolean;
+      print_station_id?: string | null;
+    },
+  ): Promise<BackendApiResponse<FiscalDocumentRecord> & { contingency?: boolean }> {
+    return apiFetch<FiscalDocumentRecord>(`billing/documents/${docId}/retry`, {
+      method: "POST",
+      body: JSON.stringify(payload || { print_receipt: true }),
+    }) as Promise<BackendApiResponse<FiscalDocumentRecord> & { contingency?: boolean }>;
+  },
+
+  async emitCreditNote(
+    docId: number,
+    payload: {
+      cod_motivo: string;
+      des_motivo: string;
+      print_receipt?: boolean;
+      print_station_id?: string | null;
+    },
+  ): Promise<BackendApiResponse<FiscalDocumentRecord> & { print_result?: { ok: boolean; message: string } | null }> {
+    return apiFetch<FiscalDocumentRecord>(`billing/documents/${docId}/credit-note`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }) as Promise<BackendApiResponse<FiscalDocumentRecord> & { print_result?: { ok: boolean; message: string } | null }>;
+  },
+
+  async reprintFiscalDocument(
+    docId: number,
+    printStationId?: string | null,
+  ): Promise<BackendApiResponse<{ ok: boolean; print_result?: { ok: boolean; message: string } }>> {
+    return apiFetch(`billing/documents/${docId}/reprint`, {
+      method: "POST",
+      body: JSON.stringify({ print_station_id: printStationId || null }),
+    });
+  },
+
+  async getPrintConfig(): Promise<BackendApiResponse<Record<string, unknown>>> {
+    return apiFetch<Record<string, unknown>>("print/config");
+  },
+
+  async updatePrintConfig(payload: Record<string, unknown>): Promise<BackendApiResponse<Record<string, unknown>>> {
+    return apiFetch<Record<string, unknown>>("print/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
     });
   },
 };

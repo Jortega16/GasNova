@@ -31,16 +31,12 @@ class ConfigurationAPI:
         data = self._client.request_data("GetConfigurationIdentifier")
         return ConfigurationIdentifier.model_validate(data or {})
 
-    def backup_configuration(self) -> Any:
-        return self._client.request_data("BackupConfiguration")
+    def backup_configuration(self, restore_on_startup: bool = False) -> Any:
+        return self._client.request_data("BackupConfiguration", {"RestoreConfigurationOnStartup": restore_on_startup})
 
-    def restore_configuration(self, configuration: Mapping[str, Any] | str) -> Any:
-        data: Any
-        if isinstance(configuration, Mapping):
-            data = dict(configuration)
-        else:
-            data = {"Configuration": configuration}
-        return self._client.request_data("RestoreConfiguration", data)
+    def restore_configuration(self) -> Any:
+        """Restore Config.js from the controller SD card."""
+        return self._client.request_data("RestoreConfiguration")
 
     def get_remote_server_configuration(self) -> RemoteServerConfiguration:
         data = self._client.request_data("GetRemoteServerConfiguration")
@@ -50,11 +46,29 @@ class ConfigurationAPI:
         data = configuration.to_dict() if isinstance(configuration, RemoteServerConfiguration) else dict(configuration)
         return self._client.request_data("SetRemoteServerConfiguration", data)
 
-    def get_parameter(self, parameter: str) -> ParameterValue:
-        data = self._client.request_data("GetParameter", {"Parameter": parameter})
-        if isinstance(data, Mapping):
-            return ParameterValue.model_validate(data)
-        return ParameterValue(parameter=parameter, value=data)
+    @staticmethod
+    def _parameter_data(device: str, address: int, number: int | None = None) -> dict:
+        from .exceptions import PTS2ValidationError
+        if device not in {"PTS", "Pump", "Probe", "Reader", "PriceBoard"} or not 1 <= address <= 9999:
+            raise PTS2ValidationError("device and address are required jsonPTS fields")
+        data = {"Device": device, "Address": address}
+        if device != "PTS":
+            if number is None or not 1 <= number <= 99:
+                raise PTS2ValidationError("number must be 1..99 for peripheral parameters")
+            data["Number"] = number
+        return data
 
-    def set_parameter(self, parameter: str, value: Any) -> Any:
-        return self._client.request_data("SetParameter", {"Parameter": parameter, "Value": value})
+    def get_parameter(self, *, device: str, address: int, number: int | None = None) -> ParameterValue:
+        data = self._client.request_data("GetParameter", self._parameter_data(device, address, number))
+        return ParameterValue.model_validate(data)
+
+    def set_parameter(self, *, device: str, address: int, value: str, number: int | None = None, mask: str | None = None) -> Any:
+        import re
+        from .exceptions import PTS2ValidationError
+        data = self._parameter_data(device, address, number)
+        for key, item in (("Value", value), ("Mask", mask)):
+            if item is not None:
+                if not isinstance(item, str) or not re.fullmatch(r"[0-9a-fA-F]{1,8}", item):
+                    raise PTS2ValidationError(f"{key} must contain 1..8 hexadecimal digits")
+                data[key] = item
+        return self._client.request_data("SetParameter", data)

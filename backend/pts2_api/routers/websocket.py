@@ -17,14 +17,29 @@ from ..live_state import live_state
 router = APIRouter(tags=["websocket"])
 
 
+def _publish_live_snapshot(db: Session) -> None:
+    """Actualiza el snapshot cacheado de live_broadcaster antes de notificar.
+
+    Best-effort: nunca debe bloquear o romper la confirmación al PTS-2 si
+    falta alguna tabla en pruebas unitarias aisladas.
+    """
+    try:
+        from .live import build_cached_live_snapshot
+        snapshot = build_cached_live_snapshot(db)
+        if snapshot["pumps"] or snapshot["tanks"]:
+            live_broadcaster.set_latest_snapshot(snapshot)
+    except Exception as exc:
+        logger.debug("No se pudo construir snapshot en caché para WS: %s", exc)
+
+
 @router.websocket("/ws/live-state")
 async def live_state_stream(websocket: WebSocket) -> None:
-    """Avisa al dashboard cuando /live/state tiene datos nuevos que pedir.
+    """Envía el snapshot en vivo al dashboard cuando hay cambios en el PTS-2.
 
-    No transmite el snapshot por este socket — solo una señal de "algo
-    cambió" (ver live_broadcast.py). El cliente reacciona re-pidiendo
-    GET /live/state. Si esta conexión se cae, el dashboard vuelve a su
-    polling normal como respaldo.
+    Al conectar, envía el último snapshot disponible (si existe). Ante cada
+    paquete entrante, `live_broadcaster` difunde el estado actualizado (con
+    throttle suave en ráfagas de `UploadStatus`). Si esta conexión se cae,
+    el dashboard vuelve a su polling normal como respaldo.
     """
     await live_broadcaster.connect(websocket)
     try:
@@ -40,7 +55,7 @@ async def live_state_stream(websocket: WebSocket) -> None:
 @router.websocket("/ws/pumps")
 async def pump_events(websocket: WebSocket, pump_id: int = 1, interval: float = 2.0) -> None:
     await websocket.accept()
-    client = get_pts2_client()
+    client = websocket.app.state.pts2_client
     try:
         while True:
             try:
@@ -63,8 +78,6 @@ async def pump_events(websocket: WebSocket, pump_id: int = 1, interval: float = 
             await asyncio.sleep(max(interval, 0.5))
     except WebSocketDisconnect:
         return
-    finally:
-        client.close()
 
 
 # ─── PTS-2 Event Server WebSocket ──────────────────────────────────────────
@@ -124,12 +137,15 @@ def parse_datetime(dt_str: str | None) -> datetime:
         return datetime.now(timezone.utc)
 
 
-def _auto_close_transaction(websocket: WebSocket, pump_id: int, transaction: int | None = None) -> None:
-    """Envía PumpCloseTransaction al PTS-2 en un hilo separado para no bloquear el WebSocket.
+def _auto_close_transaction(app: Any, pump_id: int, transaction: int | None = None) -> None:
+    """Envía PumpCloseTransaction al PTS-2 en un hilo separado para no bloquear el caller.
 
-    Esto implementa el gap 2: cuando el PTS-2 envía UploadPumpTransaction por WebSocket,
-    el backend confirma automáticamente cerrando la transacción vía HTTP, liberando la bomba
-    sin necesidad de que el POS lo haga explícitamente.
+    Esto implementa el gap 2: cuando el PTS-2 envía UploadPumpTransaction (por
+    WebSocket o por HTTP push), el backend confirma automáticamente cerrando
+    la transacción vía HTTP saliente, liberando la bomba sin necesidad de que
+    el POS lo haga explícitamente. `app` es la instancia FastAPI — no hace
+    falta el socket entrante, esta llamada siempre sale por su propio cliente
+    HTTP hacia el PTS-2, sin importar por cuál canal llegó el paquete.
 
     jsonPTS §124: PumpCloseTransaction requiere "Transaction" — debe coincidir con el
     número reportado en PumpEndOfTransactionStatus/UploadPumpTransaction. Antes solo se
@@ -138,7 +154,7 @@ def _auto_close_transaction(websocket: WebSocket, pump_id: int, transaction: int
     """
     def _close() -> None:
         try:
-            client = websocket.app.state.pts2_client
+            client = app.state.pts2_client
             # client.pumps.close_transaction() ya arma "Transaction"; si no se
             # conoce aquí, hace su propio PumpGetStatus como respaldo.
             client.pumps.close_transaction(pump_id, transaction=transaction)
@@ -149,20 +165,27 @@ def _auto_close_transaction(websocket: WebSocket, pump_id: int, transaction: int
     threading.Thread(target=_close, daemon=True).start()
 
 
-def _consume_auth_shift(websocket: WebSocket, pump_id: int) -> str | None:
+def _consume_auth_shift(app: Any, pump_id: int) -> str | None:
     """Recupera y limpia el shift_id capturado en la autorización para este pump.
 
-    Best-effort: si el websocket no tiene app/state (p. ej. en tests con un
-    fake), simplemente no hay turno capturado y se usa el turno activo.
+    Best-effort: si no hay `app` (p. ej. en tests con un fake), simplemente no
+    hay turno capturado y se usa el turno activo.
     """
-    app = getattr(websocket, "app", None)
     if app is None:
         return None
     auth_shifts: dict = getattr(app.state, "pump_auth_shifts", {})
     return auth_shifts.pop(pump_id, None)
 
 
-async def handle_packet(packet: dict[str, Any], websocket: WebSocket, db: Session):
+async def handle_packet(packet: dict[str, Any], app: Any, db: Session) -> dict | None:
+    """Procesa un paquete jsonPTS entrante y devuelve la respuesta a mandarle
+    al PTS-2 (o None si no aplica ninguna). Independiente del transporte: lo
+    llaman tanto el WebSocket entrante (/ptsWebSocket) como los endpoints de
+    push por HTTP (/pts-push) — mismo procesamiento, solo cambia quién envía
+    la respuesta de vuelta (el propio socket vs. el cuerpo de la respuesta
+    HTTP). `app` es la instancia FastAPI, para las llamadas salientes al
+    PTS-2 (auto-close, shift capturado) que no dependen del canal de entrada.
+    """
     packet_id = packet.get("Id", 1)
     packet_type = packet.get("Type")
     data = packet.get("Data", {})
@@ -186,7 +209,7 @@ async def handle_packet(packet: dict[str, Any], websocket: WebSocket, db: Sessio
             db.rollback()
 
     if packet_type == "Ping":
-        await websocket.send_text(json.dumps({
+        return {
             "Protocol": "jsonPTS",
             "Packets": [
                 {
@@ -194,205 +217,28 @@ async def handle_packet(packet: dict[str, Any], websocket: WebSocket, db: Sessio
                     "Type": "Pong"
                 }
             ]
-        }))
-        return
+        }
 
-    if packet_type == "UploadPumpTransaction":
-        logger.info("Venta recibida: %s", data)
-        record_pump_event()
-        # Solo true si upsert_pending_transaction() realmente insertó/actualizó
-        # la fila — controla la razón que se manda por notify_changed() para
-        # que el frontend no dispare un refetch de "pendientes" en vano cuando
-        # este paquete se descartó (sin despacho real, venta cero, etc.): el
-        # push de /live/state (bombas/tanques) sigue saliendo siempre, solo se
-        # evita la llamada extra a GET /pumps/pending-transactions.
-        pending_saved = False
+    if isinstance(packet_type, str) and packet_type.startswith("Upload") and packet_type != "UploadStatus":
+        from ..ingestion import ingest
+        state = getattr(app, "state", None)
+        controller = packet.get("_controller_id") or getattr(state, "controller_id", None) or "configured-controller"
+        shifts = getattr(state, "pump_auth_shifts", {})
+        pump = data.get("Pump")
         try:
-            pump_id_val: int = data.get("Pump", 1)
-            transaction = data.get("Transaction") or data.get("TransactionId") or data.get("Id")
-            trx_id = str(transaction or f"{pump_id_val}-{data.get('DateTimeEnd') or data.get('DateTime') or datetime.now(timezone.utc).isoformat()}")
-            # Recupera el shift capturado en el momento de la autorización (gap #4).
-            auth_shift_id = _consume_auth_shift(websocket, pump_id_val)
-
-            # No hubo despacho real (manguera levantada y colgada sin surtir
-            # combustible): no crear una "venta" fantasma. También ignora si
-            # nunca hubo PumpFillingStatus desde la última autorización — el
-            # PTS a menudo reenvía Volume/Amount de la trx anterior.
-            upload_volume = float(data.get("Volume") or 0)
-            upload_amount = float(data.get("Amount") or 0)
-            fill = live_state.get_fill_cycle(pump_id_val)
-            no_live_fill = (
-                not fill.get("fill_seen")
-                and float(fill.get("peak_volume") or 0) <= 0
-                and float(fill.get("peak_amount") or 0) <= 0
-            )
-            if (upload_volume <= 0 and upload_amount <= 0) or no_live_fill:
-                logger.info(
-                    "UploadPumpTransaction sin despacho real — ignorado. pump=%s vol=%s amt=%s fill_seen=%s",
-                    pump_id_val,
-                    upload_volume,
-                    upload_amount,
-                    fill.get("fill_seen"),
-                )
-                # Si el PTS reportó volumen/monto real pero no vimos localmente un
-                # PumpFillingStatus (reconexión de WS, reinicio a mitad de despacho),
-                # no lo descartamos en silencio: puede ser una venta real perdida.
-                if no_live_fill and (upload_volume > 0 or upload_amount > 0):
-                    try:
-                        db.add(SystemAlert(
-                            alert_code=0,
-                            alert_type="warning",
-                            description=(
-                                f"Posible venta no registrada en Cara {pump_id_val}: "
-                                f"PTS reportó {upload_volume:.3f} vol / {upload_amount:.2f} monto "
-                                "pero no se detectó despacho localmente (fill_seen=False). "
-                                "Verifique los contadores físicos del surtidor."
-                            ),
-                            device_id=pump_id_val,
-                            alert_time=datetime.now(timezone.utc),
-                            resolved=False,
-                        ))
-                        db.commit()
-                    except Exception as alert_exc:
-                        logger.error("Error saving SystemAlert (venta posiblemente perdida): %s", alert_exc)
-                        db.rollback()
-                live_state.reset_fill_cycle(pump_id_val)
-            else:
-                peak_vol = float(fill.get("peak_volume") or 0)
-                peak_amt = float(fill.get("peak_amount") or 0)
-                if peak_vol > 0:
-                    upload_volume = peak_vol
-                if peak_amt > 0:
-                    upload_amount = peak_amt
-                unit_price = resolve_unit_price(data)
-                if unit_price is None:
-                    snap = live_state.get_all_pumps(max_age_seconds=60.0).get(pump_id_val) or {}
-                    prices = snap.get("nozzle_prices") or []
-                    nz = data.get("Nozzle") or snap.get("nozzle")
-                    try:
-                        nz_i = int(nz) if nz is not None else 0
-                    except (TypeError, ValueError):
-                        nz_i = 0
-                    if nz_i > 0 and prices and 0 <= (nz_i - 1) < len(prices):
-                        unit_price = float(prices[nz_i - 1] or 0) or None
-                upload_volume = derive_volume(upload_volume, upload_amount, unit_price)
-
-                if is_zero_sale(upload_volume, upload_amount):
-                    logger.info(
-                        "UploadPumpTransaction venta cero — ignorado. pump=%s vol=%s amt=%s",
-                        pump_id_val,
-                        upload_volume,
-                        upload_amount,
-                    )
-                    live_state.reset_fill_cycle(pump_id_val)
-                else:
-                    try:
-                        upsert_pending_transaction(
-                            db,
-                            pump_id=pump_id_val,
-                            nozzle=data.get("Nozzle"),
-                            volume=upload_volume,
-                            amount=upload_amount,
-                            fuel_type=data.get("FuelGradeName") or data.get("Product") or data.get("ProductName"),
-                            trx_id=trx_id,
-                            pts_transaction_id=str(transaction) if transaction is not None else trx_id,
-                            raw_payload=data,
-                            started_at=data.get("DateTimeStart") or data.get("DateTime"),
-                            completed_at=data.get("DateTimeEnd") or data.get("DateTime"),
-                            station_code=str(data.get("Station") or data.get("StationCode") or "") or None,
-                            pos_terminal_code=str(data.get("Terminal") or data.get("PosTerminalCode") or "") or None,
-                            shift_id=auth_shift_id,
-                        )
-                        pending_saved = True
-                    except ValueError as exc:
-                        if str(exc) != "zero_sale_rejected":
-                            raise
-                        logger.info("UploadPumpTransaction rechazado (venta cero). pump=%s", pump_id_val)
-                    live_state.reset_fill_cycle(pump_id_val)
-        except Exception as exc:
-            logger.error("Error saving PendingTransaction: %s", exc)
+            event = ingest(db, controller, packet, shift_id=shifts.get(pump))
+        except Exception:
             db.rollback()
-        # Gap 2: cierra la transacción en el PTS-2 automáticamente al recibir UploadPumpTransaction.
-        # El PTS-2 queda en PumpEndOfTransactionStatus hasta que el POS envía PumpCloseTransaction
-        # con el mismo número de "Transaction" (jsonPTS §124) — se toma del propio paquete.
-        try:
-            trx_number = int(transaction) if transaction is not None else None
-        except (TypeError, ValueError):
-            trx_number = None
-        _auto_close_transaction(websocket, pump_id_val, transaction=trx_number)
-        await live_broadcaster.notify_changed(
-            "UploadPumpTransaction" if pending_saved else "UploadPumpTransactionSkipped",
-            pump_id_val,
-        )
-        await websocket.send_text(json.dumps(confirmation(packet_id, packet_type)))
-        return
-
-    if packet_type == "UploadTankMeasurement":
-        logger.info("Medición de tanque recibida: %s", data)
-        try:
-            measurement = TankMeasurement(
-                tank_id=data.get("Tank", 1),
-                probe_id=data.get("Probe", 1),
-                height=data.get("Height"),
-                volume=data.get("Volume"),
-                temperature=data.get("Temperature"),
-                product_code=str(data.get("ProductCode", "")),
-                measurement_time=parse_datetime(data.get("DateTime"))
-            )
-            db.add(measurement)
-            db.commit()
-        except Exception as exc:
-            logger.error("Error saving TankMeasurement: %s", exc)
-            db.rollback()
-        # Independiente del resultado del guardado en BD: la caché en memoria
-        # que alimenta el dashboard no debe perder este dato por un problema
-        # transitorio de base de datos.
-        live_state.update_tank(data.get("Tank", 1), data)
-        await live_broadcaster.notify_changed("UploadTankMeasurement")
-        await websocket.send_text(json.dumps(confirmation(packet_id, packet_type)))
-        return
-
-    if packet_type == "UploadInTankDelivery":
-        logger.info("Descarga en tanque recibida: %s", data)
-        try:
-            delivery = InTankDelivery(
-                tank_id=data.get("Tank", 1),
-                delivery_date=parse_datetime(data.get("DateTime")),
-                volume=data.get("Volume", 0.0),
-                product_code=data.get("ProductCode"),
-                notes="Recibido vía WebSocket UploadInTankDelivery"
-            )
-            db.add(delivery)
-            db.commit()
-        except Exception as exc:
-            logger.error("Error saving InTankDelivery: %s", exc)
-            db.rollback()
-        await websocket.send_text(json.dumps(confirmation(packet_id, packet_type)))
-        return
-
-    if packet_type == "UploadAlertRecord":
-        logger.warning("Alerta recibida: %s", data)
-        try:
-            # Campos según protocolo jsonPTS cmd #208: DeviceType, DeviceNumber, State, Code, DateTime
-            device_type = data.get("DeviceType", "PTS")
-            device_number = data.get("DeviceNumber", 0)
-            state = data.get("State", "Detected")   # Started | Finished | Detected
-            code = data.get("Code", 0)
-            description = f"{device_type} #{device_number} — {state} (code {code})"
-            alert = SystemAlert(
-                alert_code=code,
-                alert_type=device_type,
-                description=description,
-                alert_time=parse_datetime(data.get("DateTime")),
-                resolved=state == "Finished",
-            )
-            db.add(alert)
-            db.commit()
-        except Exception as exc:
-            logger.error("Error saving SystemAlert: %s", exc)
-            db.rollback()
-        await websocket.send_text(json.dumps(confirmation(packet_id, packet_type)))
-        return
+            logger.exception("No se confirmó el evento: falló persistencia")
+            return {"Protocol": "jsonPTS", "Packets": [{"Id": packet_id, "Type": packet_type,
+                    "Error": True, "Code": 1, "Message": "Persistence failed; retry"}]}
+        if event.status == "Persisted" and pump in shifts:
+            shifts.pop(pump, None)
+        if packet_type == "UploadTankMeasurement":
+            live_state.update_tank(data.get("Tank", 1), data, from_push=True)
+        _publish_live_snapshot(db)
+        await live_broadcaster.notify_changed(packet_type if event.status == "Persisted" else "EventReview", pump)
+        return confirmation(packet_id, packet_type)
 
     if packet_type == "UploadStatus":
         # Empuje periódico de estado de bomba (equivalente a lo que devuelve
@@ -420,6 +266,13 @@ async def handle_packet(packet: dict[str, Any], websocket: WebSocket, db: Sessio
                 volume=data.get("Volume"),
                 amount=data.get("Amount"),
                 transaction=data.get("Transaction"),
+                fuel_grade_id=data.get("FuelGradeId"),
+                fuel_grade_name=data.get("FuelGradeName"),
+                price=data.get("Price"),
+                last_volume=data.get("LastVolume"),
+                last_amount=data.get("LastAmount"),
+                last_transaction=data.get("LastTransaction"),
+                from_push=True,
             )
             last_pump_id = pump_id_val
         else:
@@ -449,6 +302,10 @@ async def handle_packet(packet: dict[str, Any], websocket: WebSocket, db: Sessio
                     volume=_at(filling.get("Volumes"), i),
                     amount=_at(filling.get("Amounts"), i),
                     transaction=_at(filling.get("Transactions"), i),
+                    price=_at(filling.get("Prices"), i),
+                    fuel_grade_id=_at(filling.get("FuelGradeIds"), i),
+                    fuel_grade_name=_at(filling.get("FuelGradeNames"), i),
+                    from_push=True,
                 )
                 last_pump_id = pid
 
@@ -461,6 +318,10 @@ async def handle_packet(packet: dict[str, Any], websocket: WebSocket, db: Sessio
                     volume=_at(eot.get("Volumes"), i),
                     amount=_at(eot.get("Amounts"), i),
                     transaction=_at(eot.get("Transactions"), i),
+                    price=_at(eot.get("Prices"), i),
+                    fuel_grade_id=_at(eot.get("FuelGradeIds"), i),
+                    fuel_grade_name=_at(eot.get("FuelGradeNames"), i),
+                    from_push=True,
                 )
                 last_pump_id = pid
 
@@ -474,24 +335,28 @@ async def handle_packet(packet: dict[str, Any], websocket: WebSocket, db: Sessio
                     volume=_at(idle.get("LastVolumes"), i),
                     amount=_at(idle.get("LastAmounts"), i),
                     transaction=_at(idle.get("LastTransactions"), i),
+                    price=_at(idle.get("LastPrices"), i),
+                    last_volume=_at(idle.get("LastVolumes"), i),
+                    last_amount=_at(idle.get("LastAmounts"), i),
+                    last_transaction=_at(idle.get("LastTransactions"), i),
+                    from_push=True,
                 )
                 last_pump_id = pid
 
             offline = pumps.get("OfflineStatus") or {}
             for pid in offline.get("Ids") or []:
-                live_state.update_pump(pid, status_type="PumpOfflineStatus")
+                live_state.update_pump(pid, status_type="PumpOfflineStatus", from_push=True)
                 last_pump_id = pid
 
+        _publish_live_snapshot(db)
         await live_broadcaster.notify_changed("UploadStatus", last_pump_id)
-        await websocket.send_text(json.dumps(confirmation(packet_id, packet_type)))
-        return
+        return confirmation(packet_id, packet_type)
 
     if packet_type in {
         "UploadGpsRecord", "UploadPayment", "UploadShift", "UploadConfiguration",
     }:
         logger.info("%s recibido: %s", packet_type, data)
-        await websocket.send_text(json.dumps(confirmation(packet_id, packet_type)))
-        return
+        return confirmation(packet_id, packet_type)
 
     if packet_type == "RequestTagsInformation":
         # Protocolo jsonPTS cmd #215: TagsInformation response.
@@ -507,7 +372,7 @@ async def handle_packet(packet: dict[str, Any], websocket: WebSocket, db: Sessio
             }
             for t in requested_tags
         ]
-        response = {
+        return {
             "Protocol": "jsonPTS",
             "Packets": [
                 {
@@ -517,11 +382,9 @@ async def handle_packet(packet: dict[str, Any], websocket: WebSocket, db: Sessio
                 }
             ],
         }
-        await websocket.send_text(json.dumps(response))
-        return
 
     logger.warning("Tipo no manejado: %s", packet_type)
-    await websocket.send_text(json.dumps(confirmation(packet_id, packet_type)))
+    return confirmation(packet_id, packet_type)
 
 
 @router.websocket("/ptsWebSocket")
@@ -561,7 +424,10 @@ async def pts_websocket(websocket: WebSocket):
             for packet in packets:
                 db = SessionLocal()
                 try:
-                    await handle_packet(packet, websocket, db)
+                    packet = dict(packet, _controller_id=message.get("PtsId") or pts_id or "configured-controller")
+                    response = await handle_packet(packet, websocket.app, db)
+                    if response is not None:
+                        await websocket.send_text(json.dumps(response))
                 finally:
                     db.close()
 

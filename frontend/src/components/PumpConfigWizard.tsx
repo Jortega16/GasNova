@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Settings, ChevronRight, ChevronLeft, Check, X, Loader2 } from "lucide-react";
 import { api } from "../api";
+import { MAX_DISPENSER_COUNT } from "../config";
 
 // ── Tipos ────────────────────────────────────────────────────────────────────
 
@@ -35,6 +36,7 @@ interface WizardState {
 interface Props {
   isOpen: boolean;
   nextPumpId: number;
+  existingPumpIds: number[];
   onSuccess: (pump: {
     id: number;
     name: string;
@@ -116,7 +118,7 @@ function buildInitialState(nextPumpId: number): WizardState {
   };
 }
 
-export default function PumpConfigWizard({ isOpen, nextPumpId, onSuccess, onCancel }: Props) {
+export default function PumpConfigWizard({ isOpen, nextPumpId, existingPumpIds, onSuccess, onCancel }: Props) {
   const [step, setStep] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -183,6 +185,10 @@ export default function PumpConfigWizard({ isOpen, nextPumpId, onSuccess, onCanc
     setLoading(true);
     setError(null);
     try {
+      if (existingPumpIds.includes(state.pumpId)) {
+        throw new Error(`El ID ${state.pumpId} ya pertenece a otra cara`);
+      }
+
       // Llama los 3 endpoints de configuración del PTS-2
       const res = await api.setupPumpConfiguration({
         pump: {
@@ -208,12 +214,15 @@ export default function PumpConfigWizard({ isOpen, nextPumpId, onSuccess, onCanc
         fuelType: n.fuelGradeName,
         name: n.fuelGradeName,
       }));
-      await api.saveLocalPumpConfig({
+      const saveResult = await api.saveLocalPumpConfig({
         pumpId: state.pumpId,
         name: state.pumpName,
         nozzlesCount: state.nozzles.length,
         nozzles: nozzleMappings,
       });
+      if (!saveResult.ok) {
+        throw new Error(saveResult.error || "No se pudo guardar la cara en la base de datos");
+      }
 
       onSuccess({
         id: state.pumpId,
@@ -233,7 +242,15 @@ export default function PumpConfigWizard({ isOpen, nextPumpId, onSuccess, onCanc
 
   const canNext = () => {
     if (step === 0) return state.fuelGrades.every((fg) => fg.name.trim() && fg.price > 0);
-    if (step === 1) return state.pumpName.trim() && state.address >= 1;
+    if (step === 1) {
+      return (
+        state.pumpName.trim() &&
+        state.pumpId >= 1 &&
+        state.pumpId <= MAX_DISPENSER_COUNT &&
+        !existingPumpIds.includes(state.pumpId) &&
+        state.address >= 1
+      );
+    }
     if (step === 2) return state.nozzles.length > 0;
     return true;
   };
@@ -315,14 +332,17 @@ export default function PumpConfigWizard({ isOpen, nextPumpId, onSuccess, onCanc
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] font-bold text-[#87a0cd] uppercase tracking-wider mb-1 font-sans">ID Bomba (1–100)</label>
+                  <label className="block text-[10px] font-bold text-[#87a0cd] uppercase tracking-wider mb-1 font-sans">ID Bomba (1–25)</label>
                   <input
                     type="number"
                     value={state.pumpId}
-                    min={1} max={100}
+                    min={1} max={MAX_DISPENSER_COUNT}
                     onChange={(e) => update({ pumpId: parseInt(e.target.value) || 1 })}
                     className="w-full bg-[#1b365d]/40 border border-[#355e9e] rounded py-1.5 px-3 text-xs text-white focus:outline-none focus:ring-1 focus:ring-[#93b9ff] font-sans"
                   />
+                  {existingPumpIds.includes(state.pumpId) && (
+                    <p className="mt-1 text-[9px] text-red-400">Ese ID ya está ocupado. Elija otro ID disponible.</p>
+                  )}
                 </div>
               </div>
 

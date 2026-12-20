@@ -33,7 +33,7 @@ class ReportsAPI:
     ) -> list[PumpTransaction]:
         data = self._client.request_data(
             "ReportGetPumpTransactions",
-            self._report_filter(pump=pump_id, start=date_time_start, end=date_time_end, **filters),
+            self._report_filter(pump=0 if pump_id is None else pump_id, start=date_time_start, end=date_time_end, **filters),
         )
         return [PumpTransaction.model_validate(record) for record in self._extract_records(data, ("Transactions", "Records"))]
 
@@ -46,7 +46,7 @@ class ReportsAPI:
     ) -> list[TankMeasurement]:
         data = self._client.request_data(
             "ReportGetTankMeasurements",
-            self._report_filter(tank=tank_id, start=date_time_start, end=date_time_end, **filters),
+            self._report_filter(tank=0 if tank_id is None else tank_id, start=date_time_start, end=date_time_end, **filters),
         )
         return [TankMeasurement.model_validate(record) for record in self._extract_records(data, ("Measurements", "Records"))]
 
@@ -59,7 +59,7 @@ class ReportsAPI:
     ) -> list[dict[str, Any]]:
         data = self._client.request_data(
             "ReportGetInTankDeliveries",
-            self._report_filter(tank=tank_id, start=date_time_start, end=date_time_end, **filters),
+            self._report_filter(tank=0 if tank_id is None else tank_id, start=date_time_start, end=date_time_end, **filters),
         )
         return [dict(record) for record in self._extract_records(data, ("Deliveries", "Records"))]
 
@@ -124,6 +124,12 @@ class ReportsAPI:
         end: str | datetime | None = None,
         **filters: Any,
     ) -> dict[str, Any] | None:
+        from datetime import timedelta
+        if start is None or end is None:
+            controller = self._client.get_datetime()
+            now = datetime.fromisoformat(controller["DateTime"])
+            start = start or now - timedelta(hours=48)
+            end = end or now
         data: dict[str, Any] = {}
         if pump is not None:
             data["Pump"] = pump
@@ -131,11 +137,11 @@ class ReportsAPI:
             data["Tank"] = tank
         if start is not None:
             data["DateTimeStart"] = (
-                start.isoformat(sep="T", timespec="seconds") if isinstance(start, datetime) else start
+                start.strftime("%Y-%m-%dT%H:%M:%S") if isinstance(start, datetime) else start
             )
         if end is not None:
             data["DateTimeEnd"] = (
-                end.isoformat(sep="T", timespec="seconds") if isinstance(end, datetime) else end
+                end.strftime("%Y-%m-%dT%H:%M:%S") if isinstance(end, datetime) else end
             )
         data.update({key: value for key, value in filters.items() if value is not None})
         return data or None

@@ -18,6 +18,7 @@ class FakeModel:
 class FakePumps:
     def __init__(self):
         self.calls = []
+        self.prices = {}
 
     def get_status(self, pump_id):
         self.calls.append(("get_status", pump_id))
@@ -68,9 +69,10 @@ class FakePumps:
         })
 
     def get_prices(self, pump_id):
-        return {"Pump": pump_id, "Prices": []}
+        return {"Pump": pump_id, "NozzlePrices": self.prices.get(pump_id, [4.0, 4.5, 4.2])}
 
     def set_prices(self, pump_id, prices):
+        self.prices[pump_id] = prices
         self.calls.append(("set_prices", pump_id, prices))
         return {"Pump": pump_id, "Prices": prices}
 
@@ -117,7 +119,10 @@ class FakeClient:
                     {"PumpId": 2, "FuelGradeIds": [1, 2, 3]},
                 ]
             }
+        if request_type == "GetFuelGradesPrices":
+            return {"FuelGradesPrices": getattr(self, "grade_prices", [{"FuelGradeId": 1, "Price": 4.0}, {"FuelGradeId": 2, "Price": 4.5}])}
         if request_type == "SetFuelGradesPrices":
+            self.grade_prices = data["FuelGradesPrices"]
             return {"Accepted": True}
         return {"Accepted": True}
 
@@ -151,6 +156,8 @@ def make_test_client(fake_client):
         poolclass=StaticPool,
     )
     Base.metadata.create_all(bind=engine)
+    with engine.begin() as connection:
+        connection.execute(models.DeviceUnit.__table__.insert(), [{"pump_id": n, "native_unit": "L"} for n in range(1, 5)])
     TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
     def _override_get_db():
@@ -232,7 +239,7 @@ def test_prices_endpoint_falls_back_to_live_poll_when_cache_is_empty():
     # FakePumps.get_prices() devuelve {"Pump": pump_id, "Prices": []} —
     # distinto de la forma NozzlePrices de la caché, así confirmamos que
     # se usó el camino en vivo y no un remanente de otra prueba.
-    assert response.json()["data"] == {"Pump": 1, "Prices": []}
+    assert response.json()["data"]["NozzlePrices"] == [4.0, 4.5, 4.2]
 
 
 def test_live_state_endpoint_merges_pumps_and_tanks():
@@ -261,6 +268,94 @@ def test_live_state_endpoint_merges_pumps_and_tanks():
     prices_response = client.get("/pumps/1/prices")
     assert prices_response.json()["data"]["_source"] == "live_cache"
     live_state.clear()
+
+
+def test_live_state_serves_from_fresh_push_cache_without_pts_http():
+    from pts2_api.live_broadcast import live_broadcaster
+
+    live_state.clear()
+    live_broadcaster.set_latest_snapshot(None)
+    probe_calls = []
+
+    class TrackingProbes(FakeProbes):
+        def get_all_measurements(self):
+            probe_calls.append("get_all_measurements")
+            return super().get_all_measurements()
+
+    fake = FakeClient()
+    fake.send_response_packets = [
+        SimpleNamespace(
+            id=1,
+            type="PumpIdleStatus",
+            data={"Pump": 1, "NozzlePrices": [2.1, 2.5]},
+        )
+    ]
+    fake.probes = TrackingProbes([{"Probe": 1, "ProductVolume": 9999.0}])
+    client = make_test_client(fake)
+
+    live_state.update_pump(
+        1,
+        status_type="PumpFillingStatus",
+        nozzle=2,
+        nozzle_prices=[1.5, 2.0],
+        volume=12.5,
+        amount=25.0,
+        transaction=77,
+        fuel_grade_name="Premium",
+        from_push=True,
+    )
+    live_state.update_tank(1, {"Probe": 1, "ProductVolume": 12345.0}, from_push=True)
+
+    response = client.get("/live/state?pump_count=1")
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["pumps"][0]["pump"] == 1
+    assert data["pumps"][0]["status_type"] == "PumpFillingStatus"
+    assert data["pumps"][0]["volume"] == 12.5
+    assert data["pumps"][0]["price"] == 2.0
+    assert data["pumps"][0]["fuel_grade_name"] == "Premium"
+    assert data["tanks"][0]["ProductVolume"] == 12345.0
+    assert fake.requests == []
+    assert probe_calls == []
+
+    # force=true sí debe consultar al PTS-2.
+    forced = client.get("/live/state?pump_count=1&force=true")
+    assert forced.status_code == 200
+    assert len(fake.requests) == 1
+    assert len(probe_calls) == 1
+    assert forced.json()["data"]["tanks"][0]["ProductVolume"] == 9999.0
+    live_state.clear()
+    live_broadcaster.set_latest_snapshot(None)
+
+
+def test_endpoints_do_not_close_shared_pts2_client():
+    from pts2_api.live_broadcast import live_broadcaster
+
+    live_state.clear()
+    live_broadcaster.set_latest_snapshot(None)
+
+    class CountingClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.close_calls = 0
+
+        def close(self):
+            self.close_calls += 1
+
+    fake = CountingClient()
+    fake.send_response_packets = [
+        SimpleNamespace(id=1, type="PumpIdleStatus", data={"Pump": 1, "NozzlePrices": [1.25]})
+    ]
+    fake.probes = FakeProbes([{"Probe": 1, "ProductVolume": 5000.0}])
+    client = make_test_client(fake)
+
+    assert client.get("/health").status_code == 200
+    assert client.get("/live/state?pump_count=1").status_code == 200
+    assert client.get("/pumps/status-all?pump_count=1").status_code == 200
+    assert client.get("/probes/measurements").status_code == 200
+    assert fake.close_calls == 0
+    live_state.clear()
+    live_broadcaster.set_latest_snapshot(None)
 
 
 def test_authorize_volume_endpoint_calls_sdk():

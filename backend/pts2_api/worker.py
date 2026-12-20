@@ -91,7 +91,7 @@ def _upsert_setting(db: Session, key: str, value: str) -> None:
         row.value = value
 
 
-def apply_price_to_pts2(client, db: Session, fuel_type: str, new_price: float) -> list[int]:
+def apply_price_to_pts2(client, db: Session, fuel_type: str, new_price: float) -> dict:
     """Push a fuel price to PTS-2 via SetFuelGradesPrices + PumpSetPrices.
 
     Devuelve la lista de pump_id a los que NO se pudo aplicar el precio
@@ -107,48 +107,9 @@ def apply_price_to_pts2(client, db: Session, fuel_type: str, new_price: float) -
     if grade_id is None:
         raise RuntimeError(f"No FuelGradeId en PTS-2 para '{fuel_type}'")
 
-    # cmd #55 — precio global por grado (crítico: si esto falla, sí se reintenta el ciclo completo)
-    client.request_data(
-        "SetFuelGradesPrices",
-        {"FuelGradesPrices": [{"FuelGradeId": grade_id, "Price": float(new_price)}]},
-    )
-
-    def _set_pump_price(pump_id: int, nozzle: int) -> bool:
-        try:
-            client.pumps.set_prices(pump_id, [{"Nozzle": nozzle, "Price": float(new_price)}])
-            return True
-        except Exception as exc:
-            logger.warning(
-                "PumpSetPrices falló para pump=%s (precio global ya aplicado): %s", pump_id, exc
-            )
-            return False
-
-    failed_pumps: list[int] = []
-
-    # También por bomba/manguera (PumpSetPrices) usando el mapeo de nozzles
-    nozzles_cfg = client.request_data("GetPumpNozzlesConfiguration", None) or {}
-    pump_nozzles = nozzles_cfg.get("PumpNozzles") or nozzles_cfg.get("pump_nozzles") or []
-    if pump_nozzles:
-        for pn in pump_nozzles:
-            pump_id = int(pn.get("PumpId") or pn.get("pump_id") or 0)
-            ids = pn.get("FuelGradeIds") or pn.get("fuel_grade_ids") or []
-            if pump_id <= 0:
-                continue
-            for nozzle_idx, fg_id in enumerate(ids):
-                if int(fg_id or 0) == grade_id:
-                    if not _set_pump_price(pump_id, nozzle_idx + 1):
-                        failed_pumps.append(pump_id)
-    else:
-        # Fallback: nozzle = FuelGradeId en cada bomba
-        for pump_id in range(1, get_pump_count(db) + 1):
-            if not _set_pump_price(pump_id, grade_id):
-                failed_pumps.append(pump_id)
-
-    setting_key = PRICE_SETTING_KEYS.get(fuel_type.lower().strip())
-    if setting_key:
-        _upsert_setting(db, setting_key, str(new_price))
-
-    return failed_pumps
+    from .price_service import apply_grade_price
+    results = apply_grade_price(client, db, grade_id, new_price)
+    return results
 
 
 def apply_scheduled_prices_cycle(db: Session | None = None) -> None:
@@ -161,7 +122,7 @@ def apply_scheduled_prices_cycle(db: Session | None = None) -> None:
     try:
         now = datetime.now()
         pending_schedules = db.query(DbScheduledPrice).filter(
-            DbScheduledPrice.status == "Pending"
+            DbScheduledPrice.status.in_(["Pending", "Partial"])
         ).all()
 
         for schedule in pending_schedules:
@@ -186,7 +147,8 @@ def apply_scheduled_prices_cycle(db: Session | None = None) -> None:
                     failed_pumps = apply_price_to_pts2(client, db, schedule.fuel_type, float(schedule.new_price))
                 finally:
                     client.close()
-                if failed_pumps:
+                schedule.results = failed_pumps
+                if any(r["status"] != "Applied" for r in failed_pumps.values()):
                     logger.warning(
                         "Applied scheduled price change %s: %s -> %s (precio global OK; "
                         "bomba(s) %s no respondieron, ej. offline — revisar manualmente)",
@@ -203,20 +165,111 @@ def apply_scheduled_prices_cycle(db: Session | None = None) -> None:
                     "Could not apply price %s to PTS-2 (se reintentará): %s",
                     schedule.id, client_err
                 )
+                schedule.results = {"error": str(client_err)}
+                schedule.status = "Failed" if isinstance(client_err, ValueError) else "Partial"
+                db.commit()
                 continue
 
-            schedule.status = "Applied"
+            schedule.status = "Partial" if any(r["status"] != "Applied" for r in failed_pumps.values()) else "Applied"
             db.commit()
     finally:
         if own_db:
             db.close()
 
 
+def process_fiscal_outbox_cycle(db: Session | None = None) -> dict[str, int]:
+    """Reintenta comprobantes en contingencia offline y sincroniza estados en Orba."""
+    from datetime import timedelta
+    from .models import FiscalDocument
+    from .orba_client import OrbaClient, OrbaRetryableError, OrbaValidationError, get_orba_settings
+    from .routers.billing import _apply_orba_response_to_doc
+
+    own_db = False
+    if db is None:
+        db = SessionLocal()
+        own_db = True
+
+    stats = {"retried": 0, "emitted": 0, "status_updated": 0}
+    try:
+        cfg = get_orba_settings(db)
+        if not cfg["enabled"] or not cfg["api_key"]:
+            return stats
+
+        now = datetime.utcnow()
+        pending = (
+            db.query(FiscalDocument)
+            .filter(
+                FiscalDocument.status == "contingency_retry",
+                (FiscalDocument.next_retry_at.is_(None)) | (FiscalDocument.next_retry_at <= now),
+            )
+            .order_by(FiscalDocument.created_at.asc())
+            .limit(10)
+            .all()
+        )
+        sent_docs = (
+            db.query(FiscalDocument)
+            .filter(
+                FiscalDocument.status == "sent",
+                FiscalDocument.orba_document_id.isnot(None),
+            )
+            .order_by(FiscalDocument.updated_at.asc())
+            .limit(10)
+            .all()
+        )
+        if not pending and not sent_docs:
+            return stats
+
+        with OrbaClient(base_url=cfg["base_url"], api_key=cfg["api_key"]) as client:
+            for doc in pending:
+                if not doc.request_payload:
+                    continue
+                stats["retried"] += 1
+                doc.attempts = (doc.attempts or 0) + 1
+                try:
+                    data = client.emit_document(doc.request_payload, idempotency_key=doc.idempotency_key)
+                    _apply_orba_response_to_doc(db, doc, data)
+                    stats["emitted"] += 1
+                except OrbaRetryableError as exc:
+                    delay = min(30 * (2 ** max(0, doc.attempts - 1)), 900)
+                    doc.last_error = str(exc)[:950]
+                    doc.next_retry_at = datetime.utcnow() + timedelta(seconds=delay)
+                    db.commit()
+                except OrbaValidationError as exc:
+                    doc.status = "rejected"
+                    doc.last_error = str(exc)[:950]
+                    doc.next_retry_at = None
+                    db.commit()
+
+            for doc in sent_docs:
+                try:
+                    st = client.get_document_status(int(doc.orba_document_id))
+                    new_status = str(st.get("status") or "").lower()
+                    if new_status in ("accepted", "accepted_with_observations", "rejected"):
+                        doc.status = new_status
+                        doc.last_error = st.get("last_error") or None
+                        db.commit()
+                        stats["status_updated"] += 1
+                except Exception:
+                    continue
+        return stats
+    finally:
+        if own_db:
+            db.close()
+
+
 async def scheduled_price_worker() -> None:
-    """Background worker that periodically checks for pending price changes."""
+    """Background worker that periodically checks for pending price changes and fiscal outbox."""
     while True:
         try:
             apply_scheduled_prices_cycle()
+            process_fiscal_outbox_cycle()
+            from .ingestion import retry_closures
+            with SessionLocal() as db:
+                client = build_pts2_client(db)
+                try:
+                    retry_closures(db, client)
+                finally:
+                    client.close()
         except Exception as exc:
             logger.exception("Error in scheduled price worker cycle: %s", exc)
         await asyncio.sleep(30)

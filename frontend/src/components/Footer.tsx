@@ -77,7 +77,7 @@ export default function Footer({
     <footer className="bg-[#191c1e] text-[#e0e3e5] px-4 py-2 border-t border-[#44474e]/40 text-xs font-mono select-none shrink-0 flex flex-wrap items-center justify-between gap-4" id="global-footer">
       
       {/* Left side: System status */}
-      <div className="flex items-center gap-4">
+      <div className="flex w-full min-w-0 flex-wrap items-center gap-x-4 gap-y-2 lg:w-auto">
         {/* Red / API Status */}
         <div className="flex items-center gap-1.5" id="network-status">
           <Wifi className={`w-4 h-4 animate-pulse ${isApiOnline ? 'text-[#2E7D32]' : 'text-[#c62828]'}`} />
@@ -133,7 +133,7 @@ export default function Footer({
       </div>
 
       {/* Middle: Simulation toggle play/pause */}
-      <div className="flex items-center gap-2 bg-[#2d3133] px-3 py-1 rounded border border-[#44474e]/50" id="simulation-indicator">
+      <div className="flex w-full min-w-0 flex-wrap items-center justify-center gap-2 bg-[#2d3133] px-3 py-1 rounded border border-[#44474e]/50 lg:w-auto" id="simulation-indicator">
         <span className="text-[10px] text-[#87a0cd] font-sans font-bold">SIMULADOR DE FLUJO:</span>
         <button
           onClick={() => setIsSimulating(!isSimulating)}
@@ -165,7 +165,7 @@ export default function Footer({
       </div>
 
       {/* Right side: Sync controls & clocks */}
-      <div className="flex items-center gap-4">
+      <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2 lg:w-auto lg:justify-end lg:gap-4">
         <div className="flex items-center gap-1 text-[11px] text-[#87a0cd]">
           <Clock className="w-3.5 h-3.5 text-[#87a0cd]" />
           <span>Sincronizado: {lastSyncTime}</span>

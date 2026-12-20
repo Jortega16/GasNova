@@ -11,6 +11,12 @@ services:
       POSTGRES_DB: gasnovalocal
     volumes:
       - gasnova_data:/var/lib/postgresql/data
+    ports:
+      # 5443: acceso directo a Postgres desde el Mac (fuera de Docker) para
+      # poder correr el backend con uvicorn nativo mientras se investiga el
+      # problema de red de Docker Desktop hacia la LAN del PTS-2. El backend
+      # local ya trae DATABASE_URL apuntando a localhost:5443 en su .env.
+      - "5443:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gasnova -d gasnovalocal"]
       interval: 10s
@@ -48,7 +54,14 @@ services:
     container_name: gasnova-frontend
     restart: unless-stopped
     ports:
-      - "80:80"
+      # ":80" deshabilitado temporalmente — en esta Mac el puerto 80 lo tiene
+      # tomado la app "Local" (WordPress), ajena a este proyecto. Reactivar
+      # cuando esa app no esté corriendo (o cambiar a otra máquina).
+      # - "80:80"
+      # 8084: acceso al frontend por puerto directo (8083 ya lo usa el
+      # backend para el WebSocket del PTS-2 — ver arriba). Mismo contenido,
+      # mismo puerto interno 80, solo se publica también aquí.
+      - "8084:80"
     depends_on:
       - gasnova-backend
 

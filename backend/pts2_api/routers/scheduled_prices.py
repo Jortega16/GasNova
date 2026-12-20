@@ -47,7 +47,6 @@ def seed_initial_scheduled_prices_if_empty(db: Session) -> None:
 @router.get("", response_model=CommandResponse, summary="List all scheduled prices")
 def list_scheduled_prices(db: Session = Depends(get_db)) -> CommandResponse:
     """Get the list of all scheduled price changes."""
-    seed_initial_scheduled_prices_if_empty(db)
     schedules = db.query(DbScheduledPrice).order_by(DbScheduledPrice.created_at.desc()).all()
     serialized = [
         ScheduledPriceResponse(
@@ -56,6 +55,7 @@ def list_scheduled_prices(db: Session = Depends(get_db)) -> CommandResponse:
             fuel_type=s.fuel_type,
             new_price=s.new_price,
             status=s.status,
+            results=s.results,
         ).model_dump()
         for s in schedules
     ]

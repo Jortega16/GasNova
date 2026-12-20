@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import PumpSavedTotalsPanel from './PumpSavedTotalsPanel';
+import PumpAutomaticOperationPanel from './PumpAutomaticOperationPanel';
+import ReconciliationPanel from './ReconciliationPanel';
+import BillingSettingsSection from './BillingSettingsSection';
 import React, { useState, useEffect, useRef } from 'react';
 import { Transaction, PaymentMethod, DispenserState, FuelType, NozzleState } from '../types';
 import { TrendingUp, CreditCard, HelpCircle, Star, ShieldCheck, Mail, ShieldAlert, Check, Terminal, Users, UserCheck, Plus, BarChart3, Database, Clock, DollarSign, Trash2, Edit2, Palette, Eye, Settings, RefreshCw, Printer, Scissors, FileText, Receipt, ChevronDown, ChevronUp, Save, Wifi, WifiOff, Download, Server, X } from 'lucide-react';
@@ -18,6 +22,7 @@ import {
   defaultGradeIdForFuel,
   EDITABLE_FUEL_OPTIONS,
 } from '../utils/pumpMapping';
+import { MAX_DISPENSER_COUNT } from '../config';
 
 // Headers para los fetch directos al API de impresión (no pasan por apiFetch)
 const printApiHeaders = (): Record<string, string> => {
@@ -127,10 +132,30 @@ export default function OtherTabs({
   const [liveRefreshSaving, setLiveRefreshSaving] = useState(false);
   const [liveRefreshResult, setLiveRefreshResult] = useState<'ok' | 'error' | null>(null);
 
-  const [remoteServerIp, setRemoteServerIp] = useState('');
-  const [remoteServerPort, setRemoteServerPort] = useState('8083');
+  // IP/puerto/modo del canal de eventos: se guardan en localStorage para que
+  // no se borren solos al recargar la página o volver a esta pestaña — antes
+  // vivían solo en memoria de React y se perdían con cada refresh, obligando
+  // a retiparlos cada vez.
+  const [remoteServerIp, setRemoteServerIp] = useState(() => localStorage.getItem('gasnova_remoteServerIp') || '');
+  const [remoteServerPort, setRemoteServerPort] = useState(() => localStorage.getItem('gasnova_remoteServerPort') || '8083');
   const [remoteConnSaving, setRemoteConnSaving] = useState(false);
-  const [remoteConnResult, setRemoteConnResult] = useState<'ok' | 'error' | null>(null);
+  const [remoteConnResult, setRemoteConnResult] = useState<'ok' | 'pending' | 'error' | null>(null);
+  /** Cómo el PTS-2 empuja eventos hacia este backend: WebSocket (conexión
+   * persistente, push instantáneo) o HTTP (un POST independiente por evento
+   * a /pts-push, sin conexión que mantener). Ver jsonPTS §UploadStatus/etc. */
+  const [transportMode, setTransportMode] = useState<'websocket' | 'http'>(
+    () => (localStorage.getItem('gasnova_transportMode') as 'websocket' | 'http') || 'websocket'
+  );
+
+  useEffect(() => {
+    localStorage.setItem('gasnova_remoteServerIp', remoteServerIp);
+  }, [remoteServerIp]);
+  useEffect(() => {
+    localStorage.setItem('gasnova_remoteServerPort', remoteServerPort);
+  }, [remoteServerPort]);
+  useEffect(() => {
+    localStorage.setItem('gasnova_transportMode', transportMode);
+  }, [transportMode]);
 
   const [newCardHolder, setNewCardHolder] = useState('');
   const [newCardLimit, setNewCardLimit] = useState('');
@@ -178,7 +203,10 @@ export default function OtherTabs({
   const [thisStationId, setThisStationId] = useState<string>(getPrintStationId());
 
   // ── Printer / Template Settings state ─────────────────────────────────────
-  const [settingsTab, setSettingsTab] = useState<'general' | 'printer' | 'station'>('general');
+  const [settingsTab, setSettingsTab] = useState<'general' | 'printer' | 'billing' | 'station' | 'equipment' | 'data' | 'connectivity'>('general');
+  const [equipmentSubTab, setEquipmentSubTab] = useState<'automatic' | 'totals' | 'mapping'>('automatic');
+  const [generalSubTab, setGeneralSubTab] = useState<'rules' | 'payments' | 'appearance'>('rules');
+  const [printerSubTab, setPrinterSubTab] = useState<'devices' | 'documents' | 'paper'>('devices');
   const [printerStatus, setPrinterStatus]   = useState<'unknown' | 'ok' | 'error'>('unknown');
   const [printerSaving, setPrinterSaving]   = useState(false);
   const [printerSaved, setPrinterSaved]     = useState(false);
@@ -285,6 +313,14 @@ export default function OtherTabs({
         if (data.pts2_username) setPts2Username(data.pts2_username);
         if (data.pts2_password) setPts2Password(data.pts2_password);
         if (data.remote_api_url) setApiEndpoint(data.remote_api_url);
+        // Canal de eventos del PTS-2 (WebSocket/HTTP push): la BD es la
+        // fuente de verdad, compartida entre navegadores/equipos — gana
+        // sobre lo que haya en localStorage de este navegador en particular.
+        if (data.remote_events_ip) setRemoteServerIp(data.remote_events_ip);
+        if (data.remote_events_port) setRemoteServerPort(data.remote_events_port);
+        if (data.remote_events_transport === 'websocket' || data.remote_events_transport === 'http') {
+          setTransportMode(data.remote_events_transport);
+        }
         setAutoAuthorizeOnNozzleUp(data.auto_authorize_on_nozzle_up === 'true');
         setAutoConsolidateEnabled(data.auto_consolidate_enabled === 'true');
         if (data.auto_consolidate_minutes) {
@@ -1093,54 +1129,191 @@ export default function OtherTabs({
       };
 
       return (
-        <div className="space-y-6 animate-fadeIn" id="system-configurations-view">
-          
-          {/* Top Header Card with sub-tabs */}
-          <div className="bg-white rounded-xl shadow border border-neutral-300 p-6">
-            <div className="border-b border-neutral-200 pb-3 flex flex-wrap gap-4 items-center justify-between">
-              <div>
-                <h2 className="font-sans font-extrabold text-lg text-slate-800 flex items-center gap-2">
-                  <Terminal className="w-5 h-5 text-[#355e9e]" />
-                  Configuraciones del Sistema
-                </h2>
-                <p className="text-xs text-slate-500 mt-1">
-                  Parámetros del negocio, impresora, plantillas de tickets y facturas.
-                </p>
+        <div className="space-y-5 animate-fadeIn" id="system-configurations-view">
+          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <div className="bg-gradient-to-r from-slate-950 via-[#102d55] to-[#173e70] px-5 py-4 text-white">
+              <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <div className="rounded-lg border border-white/15 bg-white/10 p-2">
+                      <Settings className="h-5 w-5 text-blue-200" />
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-blue-200">Centro de administración</p>
+                      <h2 className="font-sans text-lg font-extrabold tracking-tight">Ajustes del sistema</h2>
+                    </div>
+                  </div>
+                  <p className="mt-2 max-w-2xl text-xs leading-relaxed text-slate-300">
+                    Configure la operación, las caras, las conexiones y la impresión desde secciones ordenadas.
+                  </p>
+                </div>
+                <span className="mt-2 inline-flex w-fit items-center gap-2 rounded-full border border-emerald-300/20 bg-emerald-400/10 px-3 py-1 text-[10px] font-bold text-emerald-200 sm:mt-0">
+                  <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                  Configuración activa
+                </span>
               </div>
-              {/* Sub-tab pills */}
-              <div className="flex gap-1 text-xs font-bold font-sans">
-                <button
-                  onClick={() => setSettingsTab('general')}
-                  className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-all cursor-pointer ${
-                    settingsTab === 'general' ? 'bg-[#1b365d] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  <Settings className="w-3.5 h-3.5" /> General
-                </button>
-                <button
-                  onClick={() => setSettingsTab('station')}
-                  className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-all cursor-pointer ${
-                    settingsTab === 'station' ? 'bg-[#1b365d] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  <Database className="w-3.5 h-3.5" /> Estación
-                </button>
-                <button
-                  onClick={() => setSettingsTab('printer')}
-                  className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-all cursor-pointer ${
-                    settingsTab === 'printer' ? 'bg-[#1b365d] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  Impresora
-                  <span className={`w-2 h-2 rounded-full ${
-                    printerStatus === 'ok' ? 'bg-green-500' : printerStatus === 'error' ? 'bg-red-500' : 'bg-slate-400'
-                  }`} />
-                </button>
-              </div>
-
             </div>
 
+            <div className="border-b border-slate-200 bg-slate-50/80 px-3 pt-3 sm:px-4">
+              <div className="flex gap-2 overflow-x-auto pb-3 scrollbar-thin" role="tablist" aria-label="Categorías de ajustes">
+                {[
+                  { id: 'general', label: 'Operación', hint: 'Despacho y turnos', icon: Settings },
+                  { id: 'station', label: 'Estación', hint: 'Moneda y ubicación', icon: Database },
+                  { id: 'equipment', label: 'Surtidores', hint: 'Caras y contadores', icon: Terminal },
+                  { id: 'connectivity', label: 'Conectividad', hint: 'API y PTS-2', icon: RefreshCw },
+                  { id: 'data', label: 'Datos', hint: 'Conciliación y unidades', icon: ShieldCheck },
+                  { id: 'billing', label: 'Facturación', hint: 'Orba CR / PE', icon: Receipt },
+                  { id: 'printer', label: 'Impresión', hint: 'POS, tickets y cortes', icon: Printer },
+                ].map((tab) => {
+                  const Icon = tab.icon;
+                  const active = settingsTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setSettingsTab(tab.id as typeof settingsTab)}
+                      className={`group min-w-[142px] rounded-xl border px-3 py-2.5 text-left transition-all cursor-pointer ${
+                        active
+                          ? 'border-[#1b365d] bg-[#1b365d] text-white shadow-md'
+                          : 'border-slate-200 bg-white text-slate-600 hover:border-blue-300 hover:bg-blue-50/60'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-blue-200' : 'text-slate-400 group-hover:text-[#355e9e]'}`} />
+                        <span className="text-xs font-extrabold">{tab.label}</span>
+                        {tab.id === 'printer' && (
+                          <span className={`ml-auto h-2 w-2 rounded-full ${
+                            printerStatus === 'ok' ? 'bg-green-400' : printerStatus === 'error' ? 'bg-red-400' : 'bg-slate-400'
+                          }`} />
+                        )}
+                      </div>
+                      <p className={`mt-1 pl-6 text-[9px] ${active ? 'text-blue-100/80' : 'text-slate-400'}`}>{tab.hint}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {settingsTab === 'equipment' && (
+            <div className="space-y-4">
+              <div className="rounded-2xl border border-slate-200 bg-white p-2 shadow-sm">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" role="tablist" aria-label="Herramientas de surtidores">
+                  {[
+                    { id: 'automatic', label: 'Operación automática', hint: 'Autorización y cierre', icon: RefreshCw },
+                    { id: 'totals', label: 'Totalizadores', hint: 'Acumulados del PTS-2', icon: Database },
+                    { id: 'mapping', label: 'Caras y mapeo', hint: 'Mangueras y combustibles', icon: Settings },
+                  ].map((tab) => {
+                    const Icon = tab.icon;
+                    const active = equipmentSubTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setEquipmentSubTab(tab.id as typeof equipmentSubTab)}
+                        className={`flex items-center gap-3 rounded-xl border px-3 py-3 text-left transition cursor-pointer ${
+                          active
+                            ? 'border-blue-800 bg-[#1b365d] text-white shadow-sm'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-blue-300 hover:bg-blue-50'
+                        }`}
+                      >
+                        <span className={`rounded-lg p-2 ${active ? 'bg-white/10 text-blue-200' : 'bg-white text-slate-400'}`}>
+                          <Icon className="h-4 w-4" />
+                        </span>
+                        <span>
+                          <span className="block text-xs font-extrabold">{tab.label}</span>
+                          <span className={`mt-0.5 block text-[9px] ${active ? 'text-blue-100/75' : 'text-slate-400'}`}>{tab.hint}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              {equipmentSubTab === 'automatic' && <PumpAutomaticOperationPanel />}
+              {equipmentSubTab === 'totals' && <PumpSavedTotalsPanel />}
+            </div>
+          )}
+
+          {settingsTab === 'general' && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-2 shadow-sm" role="tablist" aria-label="Opciones de operación">
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  ['rules', 'Reglas de despacho', 'Autorización y consolidación'],
+                  ['payments', 'Turnos y pagos', 'Horarios y medios de cobro'],
+                  ['appearance', 'Apariencia', 'Tema y políticas'],
+                ].map(([id, label, hint]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={generalSubTab === id}
+                    onClick={() => setGeneralSubTab(id as typeof generalSubTab)}
+                    className={`rounded-xl px-3 py-2.5 text-left transition cursor-pointer ${
+                      generalSubTab === id ? 'bg-[#1b365d] text-white shadow-sm' : 'bg-slate-50 text-slate-600 hover:bg-blue-50'
+                    }`}
+                  >
+                    <span className="block text-xs font-extrabold">{label}</span>
+                    <span className={`mt-0.5 block text-[9px] ${generalSubTab === id ? 'text-blue-100/75' : 'text-slate-400'}`}>{hint}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {settingsTab === 'printer' && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-2 shadow-sm" role="tablist" aria-label="Opciones de impresión">
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  ['devices', 'Equipos', 'Impresoras y estaciones'],
+                  ['documents', 'Comprobantes', 'Encabezados y pies'],
+                  ['paper', 'Papel y ayuda', 'Corte, impuesto y guía'],
+                ].map(([id, label, hint]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={printerSubTab === id}
+                    onClick={() => setPrinterSubTab(id as typeof printerSubTab)}
+                    className={`rounded-xl px-3 py-2.5 text-left transition cursor-pointer ${
+                      printerSubTab === id ? 'bg-[#1b365d] text-white shadow-sm' : 'bg-slate-50 text-slate-600 hover:bg-blue-50'
+                    }`}
+                  >
+                    <span className="block text-xs font-extrabold">{label}</span>
+                    <span className={`mt-0.5 block text-[9px] ${printerSubTab === id ? 'text-blue-100/75' : 'text-slate-400'}`}>{hint}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {settingsTab === 'data' && <ReconciliationPanel />}
+
+          {settingsTab === 'billing' && <BillingSettingsSection />}
+
+          {!['equipment', 'data', 'billing'].includes(settingsTab) && (
+          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 sm:p-6">
+            <div className="border-b border-neutral-200 pb-3 flex flex-wrap gap-4 items-center justify-between">
+              <div>
+                <h2 className="font-sans font-extrabold text-base text-slate-800 flex items-center gap-2">
+                  <Terminal className="w-4 h-4 text-[#355e9e]" />
+                  {settingsTab === 'general' ? 'Comportamiento del terminal' :
+                   settingsTab === 'station' ? 'Identidad de la estación' :
+                   settingsTab === 'equipment' ? 'Herramientas del surtidor' :
+                   settingsTab === 'connectivity' ? 'Conexiones del sistema' :
+                   settingsTab === 'data' ? 'Revisión de integridad' : 'Impresión y comprobantes'}
+                </h2>
+                <p className="text-xs text-slate-500 mt-1">
+                  Los cambios se aplican en la sección seleccionada sin modificar las demás categorías.
+                </p>
+              </div>
+            </div>
+
+            {settingsTab === 'general' && generalSubTab === 'rules' && (
+              <>
             {/* Quick Metrics of Operation Settings */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-4 text-xs">
               <div className="bg-slate-50 border border-neutral-200 rounded-lg p-3 flex items-center gap-3">
@@ -1373,12 +1546,17 @@ export default function OtherTabs({
                 <p className="text-[10px] text-slate-400 mt-2 text-center">Guardando...</p>
               )}
             </div>
+              </>
+            )}
           </div>
+          )}
 
           {/* ── PRINTER CONFIG PANEL ─────────────────────────────────── */}
           {settingsTab === 'printer' && (
             <div className="space-y-4">
 
+              {printerSubTab === 'devices' && (
+                <>
               {/* Printer selector + status bar */}
               <div className="bg-white rounded-xl border border-neutral-200 shadow p-4">
                 <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2 border-b pb-2 mb-3">
@@ -1599,6 +1777,11 @@ export default function OtherTabs({
                 </div>
               </div>
 
+                </>
+              )}
+
+              {printerSubTab === 'documents' && (
+                <>
               {/* Station Info */}
               <div className="bg-white rounded-xl border border-neutral-200 shadow p-5 space-y-4">
                 <h3 className="font-sans font-extrabold text-sm text-slate-800 flex items-center gap-2 border-b pb-2">
@@ -1697,6 +1880,11 @@ export default function OtherTabs({
                 </div>
               </div>
 
+                </>
+              )}
+
+              {printerSubTab === 'paper' && (
+                <>
               {/* Paper & Cut Settings */}
               <div className="bg-white rounded-xl border border-neutral-200 shadow p-5">
                 <h3 className="font-sans font-extrabold text-sm text-slate-800 flex items-center gap-2 border-b pb-2 mb-4">
@@ -1820,6 +2008,8 @@ export default function OtherTabs({
                   {printerSaving ? 'Guardando...' : 'Guardar Configuración'}
                 </button>
               </div>
+                </>
+              )}
             </div>
           )}
 
@@ -1935,9 +2125,11 @@ export default function OtherTabs({
           )}
 
           {/* ── GENERAL CONFIG PANELS (only show when settingsTab === 'general') ── */}
-          {settingsTab === 'general' && (
+          {(settingsTab === 'general' || settingsTab === 'connectivity' || settingsTab === 'equipment') && (
             <>
 
+          {settingsTab === 'connectivity' && (
+            <>
           {/* TPV, API, and WebSocket Connectivity Panel */}
           <div className="bg-white rounded-xl shadow border border-neutral-300 p-6 space-y-4" id="tpv-connectivity-settings-block">
             <div>
@@ -2216,12 +2408,38 @@ export default function OtherTabs({
                   </label>
                   <p className="text-[9px] text-slate-400">
                     A diferencia de "IP DEL CONTROLADOR PTS-2" de arriba (adonde el backend llama), aquí va la
-                    IP/dominio y puerto de este servidor GasNova, a los que el PTS-2 debe conectarse por
-                    WebSocket para el push en vivo ('IpAddress'/'DomainName'/'WebsocketsPort'). Sin esto
-                    configurado el sistema queda funcionando solo con polling (hasta 10s de retraso) en vez
-                    de refresco instantáneo. Convención: 8082 para la API, 8083 dedicado para este WebSocket
-                    (evita compartir puerto con la API) — usar ese puerto publicado por Docker en el servidor.
+                    IP/dominio y puerto de este servidor GasNova, a los que el PTS-2 debe mandar sus eventos
+                    (venta, alerta, estado, etc.) para el push en vivo. Sin esto configurado el sistema queda
+                    funcionando solo con polling (hasta 10s de retraso) en vez de refresco instantáneo.
+
                   </p>
+
+                  <div className="flex items-center gap-1 bg-slate-200/60 p-0.5 rounded-lg w-fit">
+                    <button
+                      type="button"
+                      onClick={() => { setTransportMode('websocket'); setRemoteConnResult(null); }}
+                      className={`text-[10px] font-bold px-3 py-1.5 rounded cursor-pointer transition-colors ${
+                        transportMode === 'websocket' ? 'bg-white text-[#1b365d] shadow' : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      🔌 WebSocket
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setTransportMode('http'); setRemoteConnResult(null); }}
+                      className={`text-[10px] font-bold px-3 py-1.5 rounded cursor-pointer transition-colors ${
+                        transportMode === 'http' ? 'bg-white text-[#1b365d] shadow' : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      📡 HTTP Push
+                    </button>
+                  </div>
+                  <p className="text-[9px] text-slate-400">
+                    {transportMode === 'websocket'
+                      ? 'Conexión persistente — el PTS-2 mantiene el WebSocket abierto y empuja cada evento al instante por ahí.'
+                      : 'Sin conexión persistente — el PTS-2 manda cada evento como un POST HTTP independiente a /pts-push. Un poco más de overhead por evento (handshake HTTP en cada uno), pero no depende de mantener un socket vivo.'}
+                  </p>
+
                   <div className="flex items-center gap-2 flex-wrap">
                     <input
                       type="text"
@@ -2256,15 +2474,37 @@ export default function OtherTabs({
                         setRemoteConnSaving(true);
                         setRemoteConnResult(null);
                         try {
+                          // Persiste en la BD (no solo localStorage) para que estos valores
+                          // sobrevivan entre navegadores/equipos, no solo en este navegador.
+                          // Fire-and-forget: si falla, no bloquea la aplicación real al PTS-2.
+                          api.updateSystemSetting('remote_events_ip', remoteServerIp.trim()).catch(() => {});
+                          api.updateSystemSetting('remote_events_port', remoteServerPort.trim()).catch(() => {});
+                          api.updateSystemSetting('remote_events_transport', transportMode).catch(() => {});
+
                           const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(remoteServerIp.trim());
-                          const res = await api.setRemoteServerConnection({
-                            ipAddress: isIp ? remoteServerIp.trim() : undefined,
-                            domainName: isIp ? undefined : remoteServerIp.trim(),
-                            websocketsPort: port,
-                          });
-                          const ok = !!(res.ok && (res.data as any)?.is_websockets_communication_successful);
-                          setRemoteConnResult(ok ? 'ok' : 'error');
-                          setWsChannelStatus(ok ? 'ok' : 'error');
+                          const res = transportMode === 'websocket'
+                            ? await api.setRemoteServerConnection({
+                                ipAddress: isIp ? remoteServerIp.trim() : undefined,
+                                domainName: isIp ? undefined : remoteServerIp.trim(),
+                                websocketsPort: port,
+                              })
+                            : await api.setRemoteServerHttpPush({
+                                ipAddress: isIp ? remoteServerIp.trim() : undefined,
+                                domainName: isIp ? undefined : remoteServerIp.trim(),
+                                port,
+                              });
+                          if (transportMode === 'websocket') {
+                            const ok = !!(res.ok && (res.data as any)?.is_websockets_communication_successful);
+                            setRemoteConnResult(ok ? 'ok' : 'error');
+                            setWsChannelStatus(ok ? 'ok' : 'error');
+                          } else {
+                            // HTTP push no tiene un "conectó/no conectó" instantáneo como el
+                            // WebSocket (no hay conexión persistente que confirmar) — solo
+                            // sabemos que la config se aplicó bien en el PTS-2. La confirmación
+                            // real de que SÍ llegan eventos solo se ve con un evento real (una
+                            // venta, un cambio de estado) llegando a POST /pts-push.
+                            setRemoteConnResult(res.ok ? 'pending' : 'error');
+                          }
                         } catch {
                           setRemoteConnResult('error');
                         } finally {
@@ -2278,8 +2518,15 @@ export default function OtherTabs({
                     {remoteConnResult === 'ok' && (
                       <span className="text-emerald-700 text-[10px] font-bold flex items-center gap-1"><Check className="w-3 h-3" /> Conectado</span>
                     )}
+                    {remoteConnResult === 'pending' && (
+                      <span className="text-amber-600 text-[10px] font-bold" title="No hay conexión persistente que confirmar en HTTP push — se verá si de verdad llegan eventos con la próxima venta/cambio de estado real.">
+                        ⏳ Config aplicada — se confirma con el próximo evento real
+                      </span>
+                    )}
                     {remoteConnResult === 'error' && (
-                      <span className="text-red-600 text-[10px] font-bold">No conectó — revisar IP/puerto/firewall</span>
+                      <span className="text-red-600 text-[10px] font-bold">
+                        {transportMode === 'websocket' ? 'No conectó — revisar IP/puerto/firewall' : 'No se pudo aplicar en el PTS-2 — revisar IP/puerto/firewall'}
+                      </span>
                     )}
                   </div>
                 </div>
@@ -2305,7 +2552,11 @@ export default function OtherTabs({
               </button>
             </div>
           </div>
+            </>
+          )}
 
+          {settingsTab === 'general' && generalSubTab === 'appearance' && (
+            <>
           {/* Theme Selector Widget */}
           <div className="bg-white rounded-xl shadow border border-neutral-300 p-6 space-y-4">
             <div>
@@ -2381,6 +2632,11 @@ export default function OtherTabs({
             </div>
           </div>
 
+            </>
+          )}
+
+          {settingsTab === 'general' && generalSubTab === 'payments' && (
+            <>
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 font-sans">
             
             {/* Shifts Card section (6 columns) */}
@@ -2586,6 +2842,11 @@ export default function OtherTabs({
 
           </div>
 
+            </>
+          )}
+
+          {settingsTab === 'equipment' && equipmentSubTab === 'mapping' && (
+            <>
           {/* Dynamic Cara Administration & Fuel Mapping */}
           <div className="bg-white rounded-xl shadow border border-neutral-300 p-6 space-y-4" id="dispenser-mapping-administration-card">
             <div>
@@ -2604,7 +2865,7 @@ export default function OtherTabs({
               <div className="col-span-1 lg:col-span-12 space-y-2 max-h-[400px] overflow-y-auto pr-1">
                 <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
                   <span className="font-extrabold text-xs uppercase text-[#1b365d] tracking-wider">
-                    Equipos Activos y Mapeo de Pistolas ({dispensers.length})
+                    Equipos Activos y Mapeo de Pistolas ({dispensers.length}/{MAX_DISPENSER_COUNT})
                   </span>
                   <div className="flex items-center gap-2 flex-wrap">
                     {/* Sync from PTS-2 */}
@@ -2632,10 +2893,12 @@ export default function OtherTabs({
                       <button
                         type="button"
                         onClick={onOpenWizard}
-                        className="bg-emerald-600 hover:bg-emerald-700 text-white font-sans font-bold text-xs py-1.5 px-3 rounded flex items-center gap-1.5 transition-all cursor-pointer shadow-sm"
+                        disabled={dispensers.length >= MAX_DISPENSER_COUNT}
+                        className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-400 disabled:cursor-not-allowed text-white font-sans font-bold text-xs py-1.5 px-3 rounded flex items-center gap-1.5 transition-all shadow-sm"
+                        title={dispensers.length >= MAX_DISPENSER_COUNT ? 'Capacidad máxima: 25 caras' : 'Configurar una nueva cara'}
                       >
                         <Plus className="w-3.5 h-3.5" />
-                        <span>Nueva Cara / Dispensador</span>
+                        <span>{dispensers.length >= MAX_DISPENSER_COUNT ? 'Capacidad 25/25' : 'Nueva Cara / Dispensador'}</span>
                       </button>
                     )}
                   </div>
@@ -2737,7 +3000,11 @@ export default function OtherTabs({
 
             </div>
           </div>
+            </>
+          )}
 
+          {settingsTab === 'general' && generalSubTab === 'appearance' && (
+            <>
           {/* Original configurations preserved inside beautiful bottom section */}
           <div className="bg-white rounded-xl shadow border border-neutral-300 p-6">
             <h3 className="font-bold text-sm text-slate-800 border-b pb-2 mb-4 uppercase font-sans flex items-center gap-2">
@@ -2784,6 +3051,8 @@ export default function OtherTabs({
 
             </div>
           </div>
+            </>
+          )}
         </>
         )}
 

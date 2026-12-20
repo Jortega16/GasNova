@@ -77,6 +77,7 @@ _print_config: Dict[str, Any] = {
     "show_tax_detail":       False,
     "tax_rate":              0.0,
     "currency_symbol":       "$",
+    "qr_enabled":            True,
 }
 
 
@@ -173,6 +174,7 @@ class PrintConfigUpdate(BaseModel):
     show_tax_detail:       Optional[bool] = None
     tax_rate:              Optional[float]= None
     currency_symbol:       Optional[str]  = None
+    qr_enabled:            Optional[bool] = None
 
 
 # ─── Text helpers ─────────────────────────────────────────────────────────────
@@ -217,6 +219,333 @@ def _lr_bytes(left: str, right: str, W: int) -> bytes:
 
 def _div(char: str = '-', W: int = 42) -> bytes:
     return (char * W).encode('cp850') + LF
+
+
+def _wrap_lines(text: str, width: int) -> List[str]:
+    """Envuelve texto largo sin cortar palabras cuando es posible."""
+    clean = _safe(str(text or "")).strip()
+    if not clean:
+        return []
+    words = clean.split()
+    lines: List[str] = []
+    cur = ""
+    for w in words:
+        if len(w) > width:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            for i in range(0, len(w), width):
+                lines.append(w[i:i + width])
+        elif not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= width:
+            cur = f"{cur} {w}"
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _escpos_qr(data: str, module_size: int = 5, ec_level: int = 49) -> bytes:
+    """Genera secuencia binaria ESC/POS nativa GS ( k para código QR Model 2.
+
+    Args:
+        data: Texto del QR (se codifica en UTF-8 puro).
+        module_size: 1..16 (recomendado 4 para 58 mm, 5 para 80 mm).
+        ec_level: 48=L, 49=M, 50=Q, 51=H.
+    """
+    raw = (data or "").encode("utf-8")
+    if not raw:
+        return b""
+    size = max(1, min(16, int(module_size)))
+    store_len = len(raw) + 3
+    pL = store_len & 0xFF
+    pH = (store_len >> 8) & 0xFF
+    return b"".join([
+        # 165: Select Model 2 (n1=50, n2=0)
+        GS + b"(k\x04\x00\x31\x41\x32\x00",
+        # 167: Set module size
+        GS + b"(k\x03\x00\x31\x43" + bytes([size]),
+        # 169: Set error correction level
+        GS + b"(k\x03\x00\x31\x45" + bytes([ec_level]),
+        # 180: Store symbol data
+        GS + b"(k" + bytes([pL, pH]) + b"\x31\x50\x30" + raw,
+        # 181: Print symbol
+        GS + b"(k\x03\x00\x31\x51\x30",
+    ])
+
+
+def _currency_display_symbol(currency: str, fallback: str = "$") -> str:
+    return {"PEN": "S/", "CRC": "¢", "USD": "$"}.get((currency or "").upper(), fallback)
+
+
+def _payment_method_label(code: str, fallback: str = "") -> str:
+    if fallback:
+        return fallback
+    return {
+        "01": "Efectivo",
+        "02": "Tarjeta",
+        "03": "Cheque",
+        "04": "Transferencia / SINPE",
+        "05": "Recaudado por terceros",
+        "99": "Otros",
+    }.get(str(code or ""), str(code or "Efectivo"))
+
+
+def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _print_config) -> bytes:
+    """Construye el comprobante electrónico térmico ESC/POS completo (CR v4.4 / PE SUNAT / Contingencia)."""
+    W = int(cfg.get("paper_width_chars") or 42)
+    is_58mm = W <= 34
+    qr_enabled = bool(cfg.get("qr_enabled", True))
+    feed_n = int(cfg.get("feed_lines_before_cut") or 4)
+    cut_cmd = CUT_FULL if cfg.get("cut_type", "full") == "full" else CUT_PARTIAL
+
+    country = str(doc.get("country_code") or "CR").upper()
+    is_pe = country == "PE"
+    env = str(doc.get("environment") or "STAG").upper()
+    status = str(doc.get("status") or "").lower()
+    is_contingency = status == "contingency_retry"
+    currency = str(doc.get("currency") or ("PEN" if is_pe else "CRC")).upper()
+    cur = _currency_display_symbol(currency, str(cfg.get("currency_symbol") or "$"))
+
+    emitter = doc.get("emitter") or {}
+    receiver = doc.get("receiver") or {}
+    totals = doc.get("totals") or {}
+    lines = doc.get("lines") or []
+    doc_type = str(doc.get("document_type") or "03")
+
+    if is_pe:
+        titles = {
+            "01": "FACTURA ELECTRONICA",
+            "03": "BOLETA DE VENTA ELECTRONICA",
+            "07": "NOTA DE CREDITO ELECTRONICA",
+            "08": "NOTA DE DEBITO ELECTRONICA",
+        }
+        id_label = "R.U.C."
+    else:
+        titles = {
+            "01": "FACTURA ELECTRONICA",
+            "03": "TIQUETE ELECTRONICO",
+            "07": "NOTA DE CREDITO ELECTRONICA",
+            "08": "NOTA DE DEBITO ELECTRONICA",
+        }
+        id_label = "Cedula"
+
+    title = str(totals.get("document_title") or titles.get(doc_type, "COMPROBANTE ELECTRONICO"))
+    if is_contingency:
+        title = "COMPROBANTE DE CONTINGENCIA"
+
+    buf = bytearray()
+    buf += b"\x00" * 150
+    buf += LF * 2
+    buf += _codepage_cp850()
+
+    # ── Banners de estado ────────────────────────────────────────────────────
+    buf += ALIGN_CTR
+    if env != "PROD":
+        buf += BOLD_ON + _enc("*** COMPROBANTE DE PRUEBA ***") + LF + BOLD_OFF
+    if is_contingency:
+        buf += BOLD_ON + _enc("*** PENDIENTE EMISION FISCAL ***") + LF + BOLD_OFF
+
+    # ── Emisor ───────────────────────────────────────────────────────────────
+    emitter_name = emitter.get("name") or cfg.get("station_name") or "GASNOVA"
+    emitter_id = emitter.get("identification") or cfg.get("station_ruc") or ""
+    buf += BOLD_ON
+    for wl in _wrap_lines(emitter_name.upper(), W):
+        buf += _enc(wl) + LF
+    buf += BOLD_OFF
+    if emitter.get("trade_name") and emitter.get("trade_name") != emitter_name:
+        for wl in _wrap_lines(emitter["trade_name"], W):
+            buf += _enc(wl) + LF
+    if emitter_id:
+        buf += _enc(f"{id_label}: {_safe(emitter_id)}") + LF
+    if not is_pe and emitter.get("activity_code"):
+        buf += _enc(f"Act. Econ.: {_safe(emitter['activity_code'])}") + LF
+    if emitter.get("branch_code") or emitter.get("terminal_code"):
+        bt = f"Suc: {emitter.get('branch_code') or '-'}  TPV: {emitter.get('terminal_code') or '-'}"
+        buf += _enc(bt) + LF
+    addr = emitter.get("address") or cfg.get("station_address") or ""
+    for wl in _wrap_lines(addr, W):
+        buf += _enc(wl) + LF
+    phone = emitter.get("phone") or cfg.get("station_phone") or ""
+    if phone:
+        buf += _enc(f"Tel: {_safe(phone)}") + LF
+
+    buf += _div("=", W)
+    buf += BOLD_ON
+    for wl in _wrap_lines(title, W):
+        buf += _enc(wl) + LF
+    buf += BOLD_OFF
+
+    if not is_pe and not is_contingency:
+        schema = totals.get("schema_version") or "4.4"
+        buf += _enc(f"Esquema Hacienda v{schema}") + LF
+
+    consecutive = doc.get("consecutive") or (
+        f"{doc.get('serie') or ''}-{doc.get('correlativo') or ''}".strip("-")
+    )
+    if consecutive and not is_contingency:
+        buf += _enc(f"No.: {_safe(consecutive)}") + LF
+    elif doc.get("idempotency_key"):
+        buf += _enc(f"Ref.: {_safe(str(doc['idempotency_key'])[:W - 6])}") + LF
+
+    clave = str(doc.get("fiscal_key") or "").strip()
+    if not is_pe and clave:
+        buf += _enc("Clave:") + LF
+        if len(clave) == 50:
+            buf += _enc(clave[:25]) + LF
+            buf += _enc(clave[25:]) + LF
+        else:
+            for wl in _wrap_lines(clave, W):
+                buf += _enc(wl) + LF
+
+    buf += ALIGN_LEFT
+    buf += _div("-", W)
+
+    # ── Metadatos operativos GasNova ─────────────────────────────────────────
+    emitted_raw = doc.get("emitted_at") or doc.get("created_at") or ""
+    date_str = str(emitted_raw)[:19].replace("T", " ") if emitted_raw else datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    buf += _lr_bytes("FECHA:", date_str, W)
+    if doc.get("pump_label"):
+        buf += _lr_bytes("SURTIDOR:", str(doc["pump_label"]), W)
+    if doc.get("shift_id"):
+        buf += _lr_bytes("TURNO:", str(doc["shift_id"]), W)
+    if doc.get("cashier_name"):
+        buf += _lr_bytes("CAJERO:", str(doc["cashier_name"]), W)
+    buf += _lr_bytes("MONEDA:", currency, W)
+
+    # ── Receptor ─────────────────────────────────────────────────────────────
+    rec_name = str(receiver.get("rznSocial") or receiver.get("name") or "").strip()
+    rec_id = str(receiver.get("numDoc") or receiver.get("identification") or "").strip()
+    rec_email = str(receiver.get("email") or "").strip()
+    rec_addr = str(receiver.get("direccion") or receiver.get("address") or "").strip()
+    rec_act = str(receiver.get("actividadEconomica") or receiver.get("activity_code") or "").strip()
+    plate = str(doc.get("vehicle_plate") or "").strip().upper()
+
+    if rec_name or rec_id or plate:
+        buf += _div("-", W)
+        buf += BOLD_ON + _enc("CLIENTE") + LF + BOLD_OFF
+        if rec_name:
+            for wl in _wrap_lines(rec_name, W):
+                buf += _enc(wl) + LF
+        if rec_id and rec_id != "00000000":
+            rec_doc_label = ("RUC" if len(rec_id) == 11 else "DNI") if is_pe else "ID"
+            buf += _enc(f"{rec_doc_label}: {_safe(rec_id)}") + LF
+        if rec_email:
+            for wl in _wrap_lines(f"Correo: {rec_email}", W):
+                buf += _enc(wl) + LF
+        if not is_pe and rec_act:
+            buf += _enc(f"Act. Econ.: {_safe(rec_act)}") + LF
+        if rec_addr:
+            for wl in _wrap_lines(rec_addr, W):
+                buf += _enc(wl) + LF
+        if plate:
+            buf += BOLD_ON + _enc(f"PLACA / MATRICULA: {_safe(plate)}") + LF + BOLD_OFF
+
+    # ── Detalle multi-línea ──────────────────────────────────────────────────
+    buf += _div("-", W)
+    buf += BOLD_ON + _lr_bytes("DESCRIPCION", "TOTAL", W) + BOLD_OFF
+    buf += _div("-", W)
+    for line in lines:
+        desc = str(line.get("description") or line.get("descripcion") or line.get("fuel_type") or "Combustible")
+        code = str(line.get("cabys_code") or line.get("codigoCabys") or line.get("product_code") or line.get("codProducto") or "")
+        qty = float(line.get("quantity") or line.get("cantidad") or line.get("volume") or 0)
+        unit = str(line.get("unit_measure") or line.get("unidad") or ("GLL" if is_pe else "L"))
+        tot = float(line.get("total_line") or line.get("amount") or line.get("mtoValorVenta") or 0)
+        u_price = float(line.get("unit_price") or line.get("mtoPrecioUnitario") or line.get("mtoValorUnitario") or (tot / qty if qty else 0))
+
+        for wl in _wrap_lines(desc, W):
+            buf += _enc(wl) + LF
+        if code:
+            buf += _enc(f"Cod: {_safe(code)}") + LF
+        buf += _lr_bytes(f"  {qty:.3f} {unit} x {cur}{u_price:.2f}", f"{cur}{tot:.2f}", W)
+
+    # ── Totales e impuestos ──────────────────────────────────────────────────
+    buf += _div("-", W)
+    sub_grav = float(totals.get("subtotal_gravado") or 0)
+    sub_exo = float(totals.get("subtotal_exento") or 0)
+    sub_ns = float(totals.get("subtotal_no_sujeto") or 0)
+    disc_tot = float(totals.get("discount_total") or 0)
+    tax_tot = float(totals.get("tax_total") or 0)
+    grand = float(totals.get("grand_total") or 0)
+
+    if is_pe:
+        if sub_grav > 0:
+            buf += _lr_bytes("OP. GRAVADA:", f"{cur}{sub_grav:.2f}", W)
+        if sub_exo > 0:
+            buf += _lr_bytes("OP. EXONERADA:", f"{cur}{sub_exo:.2f}", W)
+        if sub_ns > 0:
+            buf += _lr_bytes("OP. INAFECTA:", f"{cur}{sub_ns:.2f}", W)
+        if disc_tot > 0:
+            buf += _lr_bytes("DESCUENTO:", f"-{cur}{disc_tot:.2f}", W)
+        buf += _lr_bytes("IGV (18%):", f"{cur}{tax_tot:.2f}", W)
+    else:
+        sub_all = sub_grav + sub_exo + sub_ns
+        if sub_all > 0:
+            buf += _lr_bytes("SUBTOTAL:", f"{cur}{sub_all:.2f}", W)
+        if disc_tot > 0:
+            buf += _lr_bytes("DESCUENTO:", f"-{cur}{disc_tot:.2f}", W)
+        for tb in totals.get("tax_breakdown") or []:
+            lbl = f"{tb.get('label') or 'IVA'}:"
+            buf += _lr_bytes(lbl[:24], f"{cur}{float(tb.get('tax') or 0):.2f}", W)
+        if not (totals.get("tax_breakdown") or []):
+            buf += _lr_bytes("IVA:", f"{cur}{tax_tot:.2f}", W)
+
+    buf += BOLD_ON
+    buf += _lr_bytes("TOTAL:", f"{cur}{grand:.2f}", W)
+    buf += BOLD_OFF
+
+    if is_pe and totals.get("amount_in_words"):
+        for wl in _wrap_lines(f"SON: {totals['amount_in_words']}", W):
+            buf += _enc(wl) + LF
+
+    # ── Pago y condición ─────────────────────────────────────────────────────
+    buf += _div("-", W)
+    cond_lbl = "Credito" if str(doc.get("condition_of_sale") or "01") == "02" else "Contado"
+    credit_days = int(doc.get("credit_days") or 0)
+    if cond_lbl == "Credito" and credit_days > 0:
+        cond_lbl = f"Credito ({credit_days} dias)"
+    buf += _lr_bytes("CONDICION:", cond_lbl, W)
+    pm_lbl = _payment_method_label(str(doc.get("payment_method") or "01"), str(doc.get("payment_label") or ""))
+    buf += _lr_bytes("MEDIO PAGO:", pm_lbl, W)
+
+    # ── Bloque QR y legal ────────────────────────────────────────────────────
+    buf += _div("=", W)
+    buf += ALIGN_CTR
+    qr_string = str(doc.get("qr_string") or "").strip()
+    if is_contingency:
+        for wl in _wrap_lines(
+            "Venta registrada. El comprobante electronico se emitira automaticamente al restablecer conexion.",
+            W,
+        ):
+            buf += _enc(wl) + LF
+    else:
+        if qr_enabled and qr_string:
+            buf += _escpos_qr(qr_string, module_size=4 if is_58mm else 5, ec_level=49)
+            buf += LF
+        if doc.get("digest_hash"):
+            buf += _enc(f"Resumen: {_safe(str(doc['digest_hash'])[:W - 9])}") + LF
+        if doc.get("cpe_query_url"):
+            buf += _enc("Consulte su comprobante en:") + LF
+            for wl in _wrap_lines(str(doc["cpe_query_url"]), W):
+                buf += _enc(wl) + LF
+            if doc.get("cpe_user"):
+                buf += _enc(f"Usr: {_safe(doc['cpe_user'])}  Clave: {_safe(doc.get('cpe_pass') or '')}") + LF
+        legend = totals.get("legal_legend") or (
+            "Representacion impresa del comprobante electronico."
+            if is_pe
+            else "Autorizada mediante resolucion N MH-DGT-RES-0027-2024"
+        )
+        for wl in _wrap_lines(legend, W):
+            buf += _enc(wl) + LF
+
+    buf += LF
+    buf += BOLD_ON + _enc("Gracias por su preferencia!") + LF + BOLD_OFF
+    buf += FEED_N(feed_n)
+    buf += cut_cmd
+    return bytes(buf)
 
 
 # ─── ESC/POS binary receipt builder ──────────────────────────────────────────
@@ -774,6 +1103,36 @@ async def print_next_shift(req: PrintNextShiftRequest, db: Session = Depends(get
         "shift_id": req.shift_id,
         "bytes_sent": len(data),
         "message": f"Turno {req.shift_id} impreso en {target}"
+    }
+
+
+class PrintFiscalReceiptRequest(BaseModel):
+    document: Dict[str, Any]
+    print_station_id: Optional[str] = None
+
+
+def dispatch_fiscal_print(
+    doc_payload: Dict[str, Any],
+    db: Session,
+    print_station_id: Optional[str] = None,
+) -> tuple[bool, str, str]:
+    """Genera los bytes ESC/POS fiscales y los envía a la impresora/estación."""
+    cfg = _get_dynamic_config(db)
+    data = _build_fiscal_receipt_bytes(doc_payload, cfg)
+    ok, msg, target = _resolve_and_send(data, db, print_station_id)
+    return ok, msg, target
+
+
+@router.post("/fiscal-receipt")
+async def print_fiscal_receipt(req: PrintFiscalReceiptRequest, db: Session = Depends(get_db)):
+    """Imprime un comprobante electrónico fiscal (CR/PE/Contingencia) con QR nativo ESC/POS."""
+    ok, msg, target = dispatch_fiscal_print(req.document, db, req.print_station_id)
+    if not ok:
+        raise HTTPException(status_code=500, detail=f"Error de impresion fiscal: {msg}")
+    return {
+        "ok": True,
+        "printer": target,
+        "message": f"Comprobante fiscal impreso en {target}",
     }
 
 

@@ -93,20 +93,54 @@ export function useLiveState(
         fetchNowRef.current();
       };
       ws.onmessage = (event) => {
-        // Flag inmediato: además de refrescar /live/state (bombas/tanques),
+        // Flag inmediato: además de aplicar el snapshot empujado por el WS,
         // avisa YA con la razón del push (p.ej. "UploadPumpTransaction" — la
         // venta ya quedó guardada en pending_transactions) para que quien
         // escuche pueda actuar en el mismo tick, sin esperar a que cambie la
         // referencia de `pumps`/`tanks` y dispare un efecto derivado después.
+        let handledFromPush = false;
         try {
           const msg = JSON.parse(event.data);
           if (msg?.type === "live_state_changed") {
             onEventRef.current?.(msg.reason ?? "unknown", msg.pump ?? null);
           }
+          if (msg?.type === "live_state_changed" || msg?.type === "live_state_snapshot") {
+            const pushedPumps: BackendPumpStatusItem[] | null =
+              Array.isArray(msg?.data?.pumps) && msg.data.pumps.length > 0
+                ? msg.data.pumps
+                : null;
+            const pushedTanks: BackendTankMeasurement[] | null =
+              Array.isArray(msg?.data?.tanks) && msg.data.tanks.length > 0
+                ? msg.data.tanks
+                : null;
+
+            if (pushedPumps || pushedTanks) {
+              setState((prev) => {
+                let nextPumps = prev.pumps;
+                if (pushedPumps) {
+                  if (!prev.pumps || prev.pumps.length === 0) {
+                    nextPumps = pushedPumps;
+                  } else {
+                    const merged = new Map<number, BackendPumpStatusItem>();
+                    for (const p of prev.pumps) merged.set(p.pump, p);
+                    for (const p of pushedPumps) merged.set(p.pump, p);
+                    nextPumps = Array.from(merged.values()).sort((a, b) => a.pump - b.pump);
+                  }
+                }
+                return {
+                  pumps: nextPumps,
+                  tanks: pushedTanks ?? prev.tanks,
+                };
+              });
+              handledFromPush = true;
+            }
+          }
         } catch {
-          // Mensaje no-JSON o inesperado: no bloquea el refresco normal.
+          // Mensaje no-JSON o inesperado: cae al refresco por HTTP.
         }
-        fetchNowRef.current();
+        if (!handledFromPush) {
+          fetchNowRef.current();
+        }
       };
       ws.onerror = () => {
         // El backoff y la caída a polling rápido se manejan en onclose.

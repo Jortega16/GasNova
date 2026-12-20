@@ -4,6 +4,7 @@ import type { FuelType, DispenserState, PriceConfig } from "../types";
 
 interface PreAuthDialogProps {
   preauthorizingPumpId: number | null;
+  initialFuelType?: FuelType;
   dispensers: DispenserState[];
   prices: PriceConfig[];
   unitMeasure: string;
@@ -20,6 +21,7 @@ interface PreAuthDialogProps {
 
 export default function PreAuthDialog({
   preauthorizingPumpId,
+  initialFuelType = "Regular Unleaded",
   dispensers,
   prices,
   unitMeasure,
@@ -40,8 +42,9 @@ export default function PreAuthDialog({
       setMode("Limit");
       setLimitType("Amount");
       setAmount("20.00");
+      setFuelGrade(initialFuelType);
     }
-  }, [preauthorizingPumpId]);
+  }, [preauthorizingPumpId, initialFuelType]);
 
   if (preauthorizingPumpId === null) return null;
 

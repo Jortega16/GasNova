@@ -36,14 +36,14 @@ def test_report_export_json_and_csv(tmp_path):
         ),
     )
 
-    records = client.reports.get_pump_transactions(pump_id=1)
+    records = client.reports.get_pump_transactions(pump_id=1, date_time_start="2026-10-01T00:00:00", date_time_end="2026-10-02T00:00:00")
     json_path = client.reports.export_json(records, tmp_path / "transactions.json")
     csv_path = client.reports.export_csv(records, tmp_path / "transactions.csv")
 
     assert len(records) == 2
     assert json.loads(json_path.read_text())[0]["Pump"] == 1
     assert "Transaction" in csv_path.read_text()
-    assert client.transport.requests[0]["Packets"][0]["Data"] == {"Pump": 1}
+    assert client.transport.requests[0]["Packets"][0]["Data"] == {"Pump": 1, "DateTimeStart": "2026-10-01T00:00:00", "DateTimeEnd": "2026-10-02T00:00:00"}
 
 
 def test_report_filter_formats_datetime():

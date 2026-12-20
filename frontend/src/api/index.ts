@@ -1,5 +1,5 @@
 export { api } from "./client";
-export { printReceiptWindow, printReceiptWithFallback } from "./print";
+export { printReceiptWindow, printReceiptWithFallback, printFiscalReceiptWindow } from "./print";
 export type { ReceiptData } from "./print";
 export type {
   BackendPumpStatus,

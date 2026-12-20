@@ -3,7 +3,7 @@
 from .configuration import ConfigurationIdentifier, NetworkSettings, ParameterValue, RemoteServerConfiguration
 from .packets import Packet, PTS2Response
 from .probes import ProbeMeasurement
-from .pumps import PumpStatus, PumpTotals, PumpTransaction
+from .pumps import PumpLastSavedTotals, SavedNozzleTotals, PumpAutomaticOperation, PumpStatus, PumpTotals, PumpTransaction
 from .reports import AlertRecord, GpsRecord
 from .tanks import TankConfiguration, TankMeasurement
 
@@ -14,8 +14,11 @@ __all__ = [
     "ConfigurationIdentifier",
     "RemoteServerConfiguration",
     "ParameterValue",
+    "PumpAutomaticOperation",
     "PumpStatus",
     "PumpTotals",
+    "PumpLastSavedTotals",
+    "SavedNozzleTotals",
     "PumpTransaction",
     "ProbeMeasurement",
     "TankConfiguration",

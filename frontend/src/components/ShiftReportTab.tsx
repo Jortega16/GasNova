@@ -5,8 +5,9 @@
 
 import React, { useState } from 'react';
 import { ShiftAlert, Transaction, ShiftDetails } from '../types';
-import { FileText, Clipboard, Printer, AlertTriangle, MessageSquare, ArrowRight, Save, Coins, CreditCard } from 'lucide-react';
+import { FileText, Clipboard, Printer, AlertTriangle, MessageSquare, ArrowRight, Save, Coins, CreditCard, History } from 'lucide-react';
 import { api } from '../api';
+import ShiftClosuresHistoryModal from './ShiftClosuresHistoryModal';
 
 interface ShiftReportTabProps {
   shiftDetails: ShiftDetails;
@@ -17,6 +18,8 @@ interface ShiftReportTabProps {
   prices: { [key: string]: number };
   isShiftClosing?: boolean;
   activeDispensingCount?: number;
+  currencySymbol?: string;
+  unitMeasure?: string;
 }
 
 export default function ShiftReportTab({
@@ -27,7 +30,9 @@ export default function ShiftReportTab({
   onCloseShift,
   prices,
   isShiftClosing = false,
-  activeDispensingCount = 0
+  activeDispensingCount = 0,
+  currencySymbol = '$',
+  unitMeasure = 'Litros',
 }: ShiftReportTabProps) {
 
   // Form states for manual meter entry
@@ -39,6 +44,10 @@ export default function ShiftReportTab({
     'Pump 5': '',
     'Pump 6': '',
   });
+
+  // Historial de cierres ya guardados — comparación mecánico vs sistema de
+  // cualquier turno cerrado anteriormente (no solo el actual).
+  const [showClosuresHistory, setShowClosuresHistory] = useState<boolean>(false);
 
   // State for creating new alert/note
   const [newNote, setNewNote] = useState<string>('');
@@ -102,7 +111,16 @@ export default function ShiftReportTab({
       <div className="col-span-1 lg:col-span-9 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <h1 className="text-2xl font-bold text-slate-900 font-sans tracking-tight">Reporte de Ventas del Turno</h1>
-          
+
+          <button
+            onClick={() => setShowClosuresHistory(true)}
+            className="bg-white hover:bg-slate-50 text-slate-700 font-sans font-semibold text-xs py-2 px-3.5 rounded-xl flex items-center gap-1.5 cursor-pointer shadow border border-neutral-300 transition-all"
+            title="Ver la comparación mecánico vs sistema de turnos ya cerrados"
+          >
+            <History className="w-3.5 h-3.5 text-[#355e9e]" />
+            <span>Historial de Cierres</span>
+          </button>
+
           {isShiftClosing && (
             <span className="bg-amber-100 border border-amber-300 text-amber-900 px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 animate-pulse font-sans">
               <span className="inline-block w-2.5 h-2.5 rounded-full bg-amber-500 animate-ping"></span>
@@ -565,6 +583,13 @@ export default function ShiftReportTab({
           </div>
         </div>
       )}
+
+      <ShiftClosuresHistoryModal
+        show={showClosuresHistory}
+        onClose={() => setShowClosuresHistory(false)}
+        currencySymbol={currencySymbol}
+        unitMeasure={unitMeasure}
+      />
 
     </div>
   );

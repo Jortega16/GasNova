@@ -104,7 +104,7 @@ class PTS2Client:
             close()
 
     def next_packet_id(self) -> int:
-        return next(self._ids)
+        return (next(self._ids) - 1) % 2147483647 + 1
 
     def packet(self, packet_type: str, data: Any | None = None, packet_id: int | str | None = None) -> Packet:
         return Packet.command(packet_type, data=data, packet_id=packet_id or self.next_packet_id())
@@ -115,8 +115,18 @@ class PTS2Client:
             "Protocol": "jsonPTS",
             "Packets": packet_list,
         }
-        raw_response = self.transport.post(payload)
+        from .coordination import pump_locks
+        pumps = [p["Data"]["Pump"] for p in packet_list
+                 if isinstance(p.get("Data"), Mapping) and isinstance(p["Data"].get("Pump"), int)]
+        with pump_locks(self, pumps):
+            raw_response = self.transport.post(payload)
         response = PTS2Response.from_payload(raw_response)
+        if response.protocol != "jsonPTS":
+            raise PTS2ProtocolError("Unexpected protocol")
+        expected = [p["Id"] for p in packet_list]
+        actual = [p.id for p in response.packets]
+        if len(actual) != len(expected) or set(actual) != set(expected):
+            raise PTS2ProtocolError("Response packet IDs do not match request")
         self._raise_packet_errors(response)
         return response
 
@@ -189,7 +199,10 @@ class PTS2Client:
 
             if "Type" not in payload:
                 raise PTS2ValidationError("each packet must contain Type")
-            payload.setdefault("Id", self.next_packet_id())
+            if "Id" not in payload:
+                payload["Id"] = self.next_packet_id()
+            if isinstance(payload["Id"], bool) or not isinstance(payload["Id"], int) or not 1 <= payload["Id"] <= 2147483647:
+                raise PTS2ValidationError("Id must be an integer in 1..2147483647")
             normalized.append(payload)
         return normalized
 
@@ -201,7 +214,7 @@ class PTS2Client:
 
     @staticmethod
     def _packet_is_error(packet: Packet) -> bool:
-        if packet.error is not None:
+        if packet.error is True:
             return True
         if packet.message and packet.message.strip().lower() == "error":
             return True
@@ -211,7 +224,7 @@ class PTS2Client:
             message = packet.data.get("Message")
             if isinstance(message, str) and message.strip().lower() == "error":
                 return True
-            return packet.data.get("Error") is not None
+            return packet.data.get("Error") is True
         return False
 
     @staticmethod

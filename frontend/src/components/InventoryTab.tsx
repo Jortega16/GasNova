@@ -131,7 +131,7 @@ export default function InventoryTab({ tanks, onRefillTank, onAddTank, setTanks,
                   }));
                 }}
                 className="bg-amber-600 hover:bg-amber-700 text-white font-sans font-bold text-xs py-1.5 px-3 rounded flex items-center gap-1.5 cursor-pointer shadow-sm transition-colors self-start sm:self-auto"
-                title="Simular calibre de Premium bajo de nivel para verificar alarma"
+                aria-label="Simular calibre de Premium bajo de nivel para verificar alarma"
               >
                 <AlertOctagon className="w-3.5 h-3.5" />
                 <span>Simular Tanque Bajo</span>
@@ -187,7 +187,7 @@ export default function InventoryTab({ tanks, onRefillTank, onAddTank, setTanks,
                     <span className="font-mono font-bold">{tank.currentLevel} / {tank.maxCapacity} Gal ({pct}%)</span>
                     
                     {isWarning && (
-                      <AlertTriangle className="w-4 h-4 text-amber-500 animate-bounce" title="¡Nivel Bajo de Combustible!" />
+                      <AlertTriangle className="w-4 h-4 text-amber-500 animate-bounce" aria-label="¡Nivel Bajo de Combustible!" />
                     )}
                   </div>
                 </div>

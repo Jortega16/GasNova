@@ -11,7 +11,17 @@ from sqlalchemy.sql import func
 from .database import Base
 
 
-class PumpTransaction(Base):
+class SaleIdentity:
+    sale_key = Column(String(64), nullable=True, unique=True)
+    controller_id = Column(String(100), nullable=True)
+    native_unit = Column(String(10), nullable=True)
+    native_volume = Column(Float, nullable=True)
+    native_price = Column(Float, nullable=True)
+    volume_liters = Column(Float, nullable=True)
+    price_per_liter = Column(Float, nullable=True)
+
+
+class PumpTransaction(SaleIdentity, Base):
     """Registro de transacciones de bombas."""
 
     __tablename__ = "pump_transactions"
@@ -44,6 +54,7 @@ class PumpTransaction(Base):
     payment_reference = Column(String(100), nullable=True)
     cashier_name = Column(String(100), nullable=True)
     source_pending_trx_id = Column(String(50), nullable=True, index=True)
+    fiscal_document_id = Column(Integer, nullable=True, index=True)
     station_code = Column(String(50), nullable=True)
     pos_terminal_code = Column(String(50), nullable=True)
     raw_payload = Column(JSON, nullable=True)
@@ -183,6 +194,7 @@ class DbScheduledPrice(Base):
     date_time = Column(String(100), nullable=False)
     fuel_type = Column(String(100), nullable=False)
     new_price = Column(Float, nullable=False)
+    results = Column(JSON, nullable=True)
     status = Column(String(50), default="Pending", nullable=False)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
 
@@ -196,7 +208,7 @@ class SystemSetting(Base):
     value = Column(String(500), nullable=False)
 
 
-class PendingTransaction(Base):
+class PendingTransaction(SaleIdentity, Base):
     """Registro de transacciones de manguera pendientes (despachos en cola transitoria)."""
 
     __tablename__ = "pending_transactions"
@@ -252,3 +264,116 @@ class PumpEventLog(Base):
     pts_transaction_id = Column(String(100), nullable=True, index=True)
     raw_payload = Column(JSON, nullable=True)
     received_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
+class DeviceUnit(Base):
+    __tablename__ = "device_units"
+    pump_id = Column(Integer, primary_key=True)
+    native_unit = Column(String(10), nullable=False)
+
+
+class ControllerEvent(Base):
+    __tablename__ = "controller_events"
+    id = Column(String(64), primary_key=True)
+    controller_id = Column(String(100), nullable=False)
+    event_type = Column(String(100), nullable=False)
+    payload = Column(JSON, nullable=False)
+    status = Column(String(30), nullable=False)
+    reason = Column(String(500), nullable=True)
+    sale_key = Column(String(64), nullable=True, index=True)
+    close_state = Column(String(30), nullable=True)
+    close_error = Column(String(500), nullable=True)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
+class Reconciliation(Base):
+    __tablename__ = "reconciliations"
+    id = Column(String(36), primary_key=True)
+    proposals = Column(JSON, nullable=False)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
+class ReconciliationAudit(Base):
+    __tablename__ = "reconciliation_audits"
+    id = Column(String(80), primary_key=True)
+    reconciliation_id = Column(String(36), nullable=False)
+    actor = Column(String(100), nullable=False)
+    before = Column(JSON, nullable=True)
+    after = Column(JSON, nullable=False)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
+class PumpAuthorization(Base):
+    __tablename__ = "pump_authorizations"
+    pump_id = Column(Integer, primary_key=True)
+    shift_id = Column(String(50), nullable=True)
+    authorized_at = Column(DateTime, nullable=False)
+
+
+class FuelFiscalMapping(Base):
+    """Mapeo fiscal por tipo de combustible para emisión en FacturacionOrba (CR/PE)."""
+
+    __tablename__ = "fuel_fiscal_mapping"
+
+    id = Column(Integer, primary_key=True, index=True)
+    fuel_type = Column(String(60), unique=True, nullable=False, index=True)
+    display_name = Column(String(120), nullable=True)
+    product_code = Column(String(32), default="", nullable=False)
+    cabys_code = Column(String(13), default="", nullable=False)
+    unit_measure = Column(String(10), default="L", nullable=False)
+    tax_rate = Column(Float, default=0.0, nullable=False)
+    tip_afe_igv = Column(String(4), default="30", nullable=False)
+    tax_treatment = Column(String(40), default="no_sujeto_sin_credito", nullable=False)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class FiscalDocument(Base):
+    """Cola outbox y registro persistente de comprobantes electrónicos emitidos vía Orba."""
+
+    __tablename__ = "fiscal_documents"
+
+    id = Column(Integer, primary_key=True, index=True)
+    idempotency_key = Column(String(128), unique=True, nullable=False, index=True)
+    shift_id = Column(String(50), nullable=True, index=True)
+    pump_transaction_ids = Column(JSON, nullable=True)
+    source_trx_ids = Column(JSON, nullable=True)
+    country_code = Column(String(4), default="CR", nullable=False)
+    environment = Column(String(10), default="STAG", nullable=False)
+    document_type = Column(String(4), default="03", nullable=False)  # 01, 03, 07, 08
+    reference_document_id = Column(Integer, nullable=True, index=True)
+    orba_document_id = Column(Integer, nullable=True, index=True)
+
+    serie = Column(String(16), nullable=True)
+    correlativo = Column(String(32), nullable=True)
+    consecutive = Column(String(40), nullable=True, index=True)
+    fiscal_key = Column(String(64), nullable=True, index=True)
+    digest_hash = Column(String(128), nullable=True)
+    qr_string = Column(String(512), nullable=True)
+    cpe_query_url = Column(String(500), nullable=True)
+    cpe_user = Column(String(64), nullable=True)
+    cpe_pass = Column(String(64), nullable=True)
+
+    currency = Column(String(8), default="CRC", nullable=False)
+    condition_of_sale = Column(String(4), default="01", nullable=False)
+    credit_days = Column(Integer, default=0, nullable=False)
+    payment_method = Column(String(4), default="01", nullable=False)
+    payment_label = Column(String(50), nullable=True)
+    vehicle_plate = Column(String(32), nullable=True)
+    cashier_name = Column(String(100), nullable=True)
+    pump_label = Column(String(100), nullable=True)
+
+    receiver_json = Column(JSON, nullable=True)
+    emitter_json = Column(JSON, nullable=True)
+    lines_json = Column(JSON, nullable=True)
+    totals_json = Column(JSON, nullable=True)
+    request_payload = Column(JSON, nullable=True)
+    response_payload = Column(JSON, nullable=True)
+    ticket_html_b64 = Column(String, nullable=True)
+
+    status = Column(String(30), default="pending_emit", nullable=False, index=True)
+    attempts = Column(Integer, default=0, nullable=False)
+    next_retry_at = Column(DateTime, nullable=True, index=True)
+    last_error = Column(String(1000), nullable=True)
+    emitted_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())

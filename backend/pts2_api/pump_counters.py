@@ -42,6 +42,8 @@ def configured_pump_ids(db: Session) -> list[int]:
 
 def read_pump_counters(client: Any, db: Session, pump_id: int) -> dict[str, Any]:
     """Lee y suma Volume/Amount de cada manguera configurada."""
+    from .ingestion import unit_for, factor
+    unit = unit_for(db, pump_id)
     nozzle_numbers = nozzle_numbers_for_pump(db, pump_id)
     nozzles_out: list[dict[str, Any]] = []
     total_volume = 0.0
@@ -67,6 +69,9 @@ def read_pump_counters(client: Any, db: Session, pump_id: int) -> dict[str, Any]
                 or getattr(totals, "amount", None)
                 or 0
             )
+            if unit is None:
+                raise ValueError("Unidad nativa pendiente de confirmar")
+            vol *= factor(unit)
             nozzles_out.append({"nozzle": nozzle, "volume": vol, "amount": amt})
             total_volume += vol
             total_amount += amt
@@ -82,7 +87,8 @@ def read_pump_counters(client: Any, db: Session, pump_id: int) -> dict[str, Any]
     return {
         "pump_id": pump_id,
         "pump_name": (config.pump_name if config and config.pump_name else f"Cara {pump_id}"),
-        "volume": round(total_volume, 3),
+        "volume": round(total_volume, 3) if unit and not errors else None,
+        "unit": "L" if unit else None,
         "amount": round(total_amount, 3),
         "nozzles": nozzles_out,
         "errors": errors or None,

@@ -22,10 +22,7 @@ router = APIRouter(tags=["health"])
 )
 def healthcheck(client: PTS2Client = Depends(get_pts2_client)) -> HealthResponse:
     """Comprueba que la API y el PTS-2 estén disponibles."""
-    try:
-        return HealthResponse(ok=True, pts2=client.healthcheck())
-    finally:
-        client.close()
+    return HealthResponse(ok=True, pts2=client.healthcheck())
 
 
 @router.get(

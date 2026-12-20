@@ -42,6 +42,8 @@ def client_fixture():
     from pts2_api.routers.users import seed_initial_users_if_empty
     from pts2_api.routers.shifts import seed_initial_shift_if_empty
     session = TestingSessionLocal()
+    from pts2_api.models import DeviceUnit
+    session.add_all([DeviceUnit(pump_id=n, native_unit="L") for n in range(1, 5)])
     try:
         seed_initial_users_if_empty(session)
         seed_initial_shift_if_empty(session)
@@ -72,6 +74,35 @@ def test_start_dispensing_returns_ok(client):
     assert response.status_code == 200
     assert response.json()["ok"] is True
     assert response.json()["data"]["pump_id"] == 1
+
+
+def test_local_pump_configuration_supports_up_to_25_pumps(client):
+    pumps = [
+        {
+            "pumpId": pump_id,
+            "name": f"Cara {pump_id}",
+            "nozzlesCount": 1,
+            "nozzles": [
+                {
+                    "nozzle": 1,
+                    "fuelGradeId": 1,
+                    "fuelType": "Regular Unleaded",
+                    "name": "Regular",
+                }
+            ],
+        }
+        for pump_id in range(1, 26)
+    ]
+
+    stored = client.put("/pumps/local-configuration", json={"pumps": pumps})
+    assert stored.status_code == 200
+    assert len(stored.json()["data"]) == 25
+
+    overflow = client.put(
+        "/pumps/local-configuration",
+        json={"pumps": pumps + [{**pumps[-1], "pumpId": 26}]},
+    )
+    assert overflow.status_code == 422
 
 
 def test_create_transaction_stores_in_db(client):
@@ -260,35 +291,28 @@ def test_upload_pump_transaction_is_saved_as_pending_not_completed(client):
             "Data": {
                 "Pump": 1,
                 "Transaction": 888,
+                "DateTime": "2026-10-16T10:00:00",
                 "Nozzle": 1,
                 "Volume": 8.0,
                 "Amount": 32.0,
                 "FuelGradeName": "Regular Unleaded",
             },
         }
-        asyncio.run(handle_packet(packet, ws, db))
+        response = asyncio.run(handle_packet(packet, ws, db))
 
-        pending = db.query(PendingTransaction).filter(PendingTransaction.trx_id == "888").one()
+        pending = db.query(PendingTransaction).filter(PendingTransaction.pts_transaction_id == "888").one()
         assert pending.pump_id == 1
         assert pending.amount == 32.0
         assert pending.pts_transaction_id == "888"
         assert pending.raw_payload["FuelGradeName"] == "Regular Unleaded"
-        assert pending.status == "Pending"
+        assert pending.status == "Review"
         assert db.query(PumpTransaction).count() == 0
-        event = db.query(PumpEventLog).filter(PumpEventLog.pts_transaction_id == "888").one()
-        assert event.event_type == "UploadPumpTransaction"
-        assert event.raw_payload["Amount"] == 32.0
+        from pts2_api.models import ControllerEvent
+        event = db.query(ControllerEvent).one()
+        assert event.payload["Amount"] == 32.0
+        assert response["Packets"][0]["Message"] == "OK"
+        assert response["Packets"][0]["Type"] == "UploadPumpTransaction"
 
-        # jsonPTS "CONFIRMATION/ERROR RESPONSE MESSAGE": la confirmación debe
-        # repetir el "Type" del paquete original y usar "Message":"OK" (no un
-        # "Type":"Confirmation" genérico con un objeto "Data").
-        assert ws.messages
-        import json as _json
-        ack = _json.loads(ws.messages[0])
-        ack_packet = ack["Packets"][0]
-        assert ack_packet["Id"] == 1
-        assert ack_packet["Type"] == "UploadPumpTransaction"
-        assert ack_packet["Message"] == "OK"
     finally:
         db.close()
 
@@ -323,6 +347,64 @@ def test_live_broadcaster_notifies_connected_clients():
     ws = asyncio.run(run())
     assert ws.accepted is True
     assert ws.sent == [{"type": "live_state_changed", "reason": "UploadStatus", "pump": 1}]
+
+
+def test_live_broadcaster_pushes_snapshot_and_throttles_status_bursts():
+    import asyncio
+    from pts2_api.live_broadcast import LiveBroadcaster
+
+    class FakeWs:
+        def __init__(self):
+            self.accepted = False
+            self.sent = []
+
+        async def accept(self):
+            self.accepted = True
+
+        async def send_json(self, payload):
+            self.sent.append(payload)
+
+    async def run():
+        broadcaster = LiveBroadcaster(min_status_interval_s=0.15)
+        ws = FakeWs()
+        await broadcaster.connect(ws)
+
+        snap1 = {"pumps": [{"pump": 1, "volume": 1.0}], "tanks": []}
+        snap2 = {"pumps": [{"pump": 1, "volume": 2.0}], "tanks": []}
+        snap3 = {"pumps": [{"pump": 1, "volume": 3.0}], "tanks": []}
+
+        # Primer UploadStatus sale inmediato con snapshot incluido.
+        broadcaster.set_latest_snapshot(snap1)
+        await broadcaster.notify_changed("UploadStatus", pump_id=1)
+        assert len(ws.sent) == 1
+        assert ws.sent[0]["data"] == snap1
+
+        # Ráfaga dentro de la ventana de 150ms se agrupa en un solo flush final.
+        broadcaster.set_latest_snapshot(snap2)
+        await broadcaster.notify_changed("UploadStatus", pump_id=1)
+        broadcaster.set_latest_snapshot(snap3)
+        await broadcaster.notify_changed("UploadStatus", pump_id=1)
+        assert len(ws.sent) == 1
+
+        await asyncio.sleep(0.22)
+        assert len(ws.sent) == 2
+        assert ws.sent[1]["reason"] == "UploadStatus"
+        assert ws.sent[1]["data"] == snap3
+
+        # UploadPumpTransaction nunca se retrasa.
+        snap4 = {"pumps": [{"pump": 1, "volume": 4.0}], "tanks": []}
+        broadcaster.set_latest_snapshot(snap4)
+        await broadcaster.notify_changed("UploadPumpTransaction", pump_id=1)
+        assert len(ws.sent) == 3
+        assert ws.sent[2]["reason"] == "UploadPumpTransaction"
+        assert ws.sent[2]["data"] == snap4
+
+        # Un nuevo cliente recibe el snapshot inicial de inmediato.
+        ws2 = FakeWs()
+        await broadcaster.connect(ws2)
+        assert ws2.sent == [{"type": "live_state_snapshot", "data": snap4}]
+
+    asyncio.run(run())
 
 
 def test_upload_status_updates_live_state_and_notifies(monkeypatch):
@@ -361,7 +443,7 @@ def test_upload_status_updates_live_state_and_notifies(monkeypatch):
     live_state.clear()
 
 
-def test_upload_tank_measurement_updates_live_state_and_notifies(monkeypatch):
+def test_upload_tank_measurement_updates_live_state_and_notifies(client, monkeypatch):
     from pts2_api.routers import websocket as ws_module
     from pts2_api.live_state import live_state
     import asyncio
@@ -383,18 +465,18 @@ def test_upload_tank_measurement_updates_live_state_and_notifies(monkeypatch):
         packet = {
             "Id": 1,
             "Type": "UploadTankMeasurement",
-            "Data": {"Tank": 2, "Probe": 2, "Volume": 1234.5, "Height": 500, "Temperature": 20.0},
+            "Data": {"Tank": 2, "Probe": 2, "ProductVolume": 1234.5, "ProductHeight": 500, "DateTime": "2026-10-16T10:00:00", "Temperature": 20.0},
         }
         asyncio.run(ws_module.handle_packet(packet, FakeWebSocket(), db))
     finally:
         db.close()
 
     assert notified == [("UploadTankMeasurement", None)]
-    assert live_state.get_all_tanks()[2]["Volume"] == 1234.5
+    assert live_state.get_all_tanks()[2]["ProductVolume"] == 1234.5
     live_state.clear()
 
 
-def test_upload_pump_transaction_notifies_live_broadcaster(monkeypatch):
+def test_upload_pump_transaction_notifies_live_broadcaster(client, monkeypatch):
     from pts2_api.routers import websocket as ws_module
     import asyncio
 
@@ -414,7 +496,7 @@ def test_upload_pump_transaction_notifies_live_broadcaster(monkeypatch):
         packet = {
             "Id": 1,
             "Type": "UploadPumpTransaction",
-            "Data": {"Pump": 4, "Transaction": 321, "Nozzle": 1, "Volume": 3.0, "Amount": 12.0},
+            "Data": {"Pump": 4, "Transaction": 321, "DateTime": "2026-10-16T10:00:00", "Nozzle": 1, "Volume": 3.0, "Amount": 12.0},
         }
         asyncio.run(ws_module.handle_packet(packet, FakeWebSocket(), db))
     finally:
@@ -575,7 +657,7 @@ def test_scheduled_prices_crud_and_cancel(client):
     # 1. List scheduled prices (seeds 3 defaults)
     response = client.get("/scheduled-prices")
     assert response.status_code == 200
-    assert len(response.json()["data"]) == 3
+    assert len(response.json()["data"]) == 0
 
     # 2. Create a new price schedule
     new_schedule = {
@@ -593,7 +675,7 @@ def test_scheduled_prices_crud_and_cancel(client):
     # 3. Verify it is included in list
     response = client.get("/scheduled-prices")
     assert response.status_code == 200
-    assert len(response.json()["data"]) == 4
+    assert len(response.json()["data"]) == 1
 
     # 4. Cancel the price schedule
     response = client.put("/scheduled-prices/SP-100/cancel")
@@ -674,7 +756,7 @@ def test_scheduled_price_worker_retries_when_pts2_unreachable(client, monkeypatc
     try:
         sched = db_verify.query(DbScheduledPrice).filter(DbScheduledPrice.id == "SP-998").first()
         assert sched is not None
-        assert sched.status == "Pending"
+        assert sched.status == "Partial"
     finally:
         db_verify.close()
 
@@ -722,7 +804,7 @@ def test_shift_transactions_association(client):
     assert tx["id"] == "TRX-12345"
     assert tx["pumpId"] == 2
     assert tx["pumpName"] == "Cara 2"
-    assert tx["volume"] == 10.0  # converted from 37.8541 liters to gallons
+    assert tx["volume"] == 37.854  # API canonical liters; presentation converts
     assert tx["amount"] == 40.0
     assert tx["fuelType"] == "Regular Unleaded"
     assert tx["paymentType"] == "Tarjeta"

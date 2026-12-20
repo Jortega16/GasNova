@@ -213,7 +213,10 @@ def complete_pending_transaction(
     if pending is None:
         raise LookupError("No se encontró la transacción pendiente")
 
-    transaction_id = normalize_transaction_id(pending.trx_id, fallback=pending.id)
+    if pending.sale_key and pending.status == "Review":
+        raise ValueError("La venta requiere revisión de turno y pago antes de procesar")
+
+    transaction_id = normalize_transaction_id(pending.pts_transaction_id if pending.sale_key else pending.trx_id, fallback=pending.id)
     existing_by_source = db.query(PumpTransaction).filter(
         PumpTransaction.source_pending_trx_id == trx_id,
     ).first()
@@ -250,6 +253,7 @@ def complete_pending_transaction(
     resolved_fuel = _resolve_fuel_type(pending.fuel_type, pending.nozzle, pending.raw_payload)
     unit_price = pending.amount / pending.volume if pending.volume else None
     transaction = PumpTransaction(
+        **{name: getattr(pending, name) for name in ("sale_key", "controller_id", "native_unit", "native_volume", "native_price", "volume_liters", "price_per_liter")},
         pump_id=pump_id,
         transaction_id=transaction_id,
         nozzle=pending.nozzle,
@@ -260,7 +264,7 @@ def complete_pending_transaction(
         start_time=pending.started_at,
         end_time=pending.completed_at,
         status=f"{status} ({payment_type})",
-        shift_id=pending.shift_id or get_active_shift_id(db),
+        shift_id=pending.shift_id if pending.sale_key else (pending.shift_id or get_active_shift_id(db)),
         payment_type=payment_type,
         document_type=document_type,
         document_number=document_number,

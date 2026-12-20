@@ -27,11 +27,8 @@ def probe_measurements(
     client: PTS2Client = Depends(get_pts2_client),
 ) -> CommandResponse:
     """Retorna las lecturas de la sonda especificada."""
-    try:
-        data = client.probes.get_measurements(probe_id)
-        return CommandResponse(data=data.model_dump(by_alias=True, exclude_none=True))
-    finally:
-        client.close()
+    data = client.probes.get_measurements(probe_id)
+    return CommandResponse(data=data.model_dump(by_alias=True, exclude_none=True))
 
 
 @router.get(
@@ -42,15 +39,12 @@ def probe_measurements(
 )
 def all_probe_measurements(client: PTS2Client = Depends(get_pts2_client)) -> CommandResponse:
     """Obtiene todas las mediciones de las sondas conectadas."""
-    try:
-        data = [item.model_dump(by_alias=True, exclude_none=True) for item in client.probes.get_all_measurements()]
-        for item in data:
-            tank_id = item.get("Probe") or item.get("Tank")
-            if tank_id is not None:
-                live_state.update_tank(tank_id, item)
-        return CommandResponse(data=data)
-    finally:
-        client.close()
+    data = [item.model_dump(by_alias=True, exclude_none=True) for item in client.probes.get_all_measurements()]
+    for item in data:
+        tank_id = item.get("Probe") or item.get("Tank")
+        if tank_id is not None:
+            live_state.update_tank(tank_id, item)
+    return CommandResponse(data=data)
 
 
 @router.get(
@@ -61,11 +55,8 @@ def all_probe_measurements(client: PTS2Client = Depends(get_pts2_client)) -> Com
 )
 def tanks_configuration(client: PTS2Client = Depends(get_pts2_client)) -> CommandResponse:
     """Recupera la configuración de los tanques del controlador."""
-    try:
-        data = [item.model_dump(by_alias=True, exclude_none=True) for item in client.tanks.get_tanks_configuration()]
-        return CommandResponse(data=data)
-    finally:
-        client.close()
+    data = [item.model_dump(by_alias=True, exclude_none=True) for item in client.tanks.get_tanks_configuration()]
+    return CommandResponse(data=data)
 
 
 @router.get(
@@ -80,10 +71,7 @@ def tank_volume_for_height(
     client: PTS2Client = Depends(get_pts2_client),
 ) -> CommandResponse:
     """Retorna el volumen estimado del tanque para la altura solicitada."""
-    try:
-        return CommandResponse(data=client.tanks.get_tank_volume_for_height(tank_id, height))
-    finally:
-        client.close()
+    return CommandResponse(data=client.tanks.get_tank_volume_for_height(tank_id, height))
 
 
 @router.post(

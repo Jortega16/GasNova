@@ -139,8 +139,6 @@ def sync_status(
         pts_info = client.request_data("GetUploadedRecordsInformation", None)
     except Exception as exc:
         return CommandResponse(data={"error": str(exc), "pts_available": False})
-    finally:
-        client.close()
 
     sd_total = pts_info.get("PumpTransactionsTotal", 0)
     sd_uploaded = pts_info.get("PumpTransactionsUploaded", 0)
@@ -185,94 +183,5 @@ def sync_pump_transactions(
     db: Session = Depends(get_db),
     client=Depends(get_pts2_client),
 ) -> CommandResponse:
-    if not date_time_start or not date_time_end:
-        default_start, default_end = _default_date_range(client)
-        date_time_start = date_time_start or default_start
-        date_time_end = date_time_end or default_end
-
-    payload: dict[str, Any] = {
-        "DateTimeStart": date_time_start,
-        "DateTimeEnd": date_time_end,
-    }
-    if pump_id is not None:
-        payload["Pump"] = pump_id
-
-    try:
-        pts_data = client.request_data("ReportGetPumpTransactions", payload)
-    except Exception as exc:
-        return CommandResponse(data={"error": str(exc), "pts_available": False})
-    finally:
-        client.close()
-
-    transactions: list[dict[str, Any]] = (
-        pts_data if isinstance(pts_data, list) else pts_data.get("Transactions", [])
-    )
-
-    inserted = 0
-    pending_inserted = 0
-    skipped = 0
-    skipped_zero = 0
-
-    for trx in transactions:
-        p_id = trx.get("Pump", 0)
-        t_id = trx.get("Transaction") or trx.get("Id") or 0
-        trx_id_str = str(t_id)
-        volume = float(trx.get("Volume") or 0)
-        amount = float(trx.get("Amount") or 0)
-        is_paid = trx.get("IsPaid")
-
-        # Sin despacho real: no recuperar fantasma de $0.00 / 0 L
-        if volume <= 0 or amount <= 0:
-            skipped_zero += 1
-            continue
-
-        exists = db.query(PumpTransaction).filter(
-            PumpTransaction.pump_id == p_id,
-            PumpTransaction.transaction_id == t_id,
-        ).first()
-
-        if exists:
-            skipped += 1
-            continue
-
-        # Cobrado en PTS → ledger completo
-        if is_paid is True:
-            record = PumpTransaction(**_map_transaction(trx))
-            db.add(record)
-            inserted += 1
-            continue
-
-        # Sin cobro (software cerrado / IsPaid false|null) → cola de cobro POS
-        _, created = upsert_pending_transaction(
-            db,
-            pump_id=int(p_id) if p_id else 0,
-            trx_id=trx_id_str,
-            nozzle=trx.get("Nozzle"),
-            volume=volume,
-            amount=amount,
-            fuel_type=_resolve_fuel_type(trx),
-            pts_transaction_id=trx_id_str,
-            raw_payload=trx,
-            started_at=trx.get("DateTimeStart") or trx.get("DateTime"),
-            completed_at=trx.get("DateTimeEnd"),
-            status="Pending",
-        )
-        if created:
-            pending_inserted += 1
-        else:
-            skipped += 1
-
-    if inserted > 0:
-        db.commit()
-
-    return CommandResponse(data={
-        "retrieved_from_pts": len(transactions),
-        "inserted": inserted,
-        "pending_inserted": pending_inserted,
-        "skipped_duplicates": skipped,
-        "skipped_zero": skipped_zero,
-        "sync_source": "sd_recovery",
-        "date_time_start": date_time_start,
-        "date_time_end": date_time_end,
-        "synced_at": datetime.now(timezone.utc).isoformat(),
-    })
+    from fastapi import HTTPException
+    raise HTTPException(409, "Use /sync/reconciliation/preview y aplique una selección revisada; la recuperación automática fue deshabilitada.")

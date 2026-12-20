@@ -19,6 +19,7 @@ export interface SystemSettings {
 interface UseSystemSettingsReturn {
   settings: SystemSettings;
   prices: PriceConfig[];
+  priceWarning: string | null;
   setPrices: React.Dispatch<React.SetStateAction<PriceConfig[]>>;
   updateSetting: <K extends keyof SystemSettings>(key: K, value: SystemSettings[K]) => void;
   saveSetting: (key: string, value: string) => Promise<void>;
@@ -56,6 +57,7 @@ const NAME_KEY_MAP: Record<FuelType, string> = {
 export function useSystemSettings(): UseSystemSettingsReturn {
   const [settings, setSettings] = useState<SystemSettings>(DEFAULTS);
   const [prices, setPrices] = useState<PriceConfig[]>(INITIAL_PRICES);
+  const [priceWarning, setPriceWarning] = useState<string | null>(null);
 
   const load = () => {
     api.getSystemSettings().then(res => {
@@ -63,7 +65,7 @@ export function useSystemSettings(): UseSystemSettingsReturn {
       const data = res.data;
 
       setSettings({
-        unitMeasure: data.unit_measure ?? DEFAULTS.unitMeasure,
+        unitMeasure: data.unit_measure === 'Galones' ? 'Galones' : 'Litros',
         currencySymbol: data.currency_symbol ?? DEFAULTS.currencySymbol,
         stationCountry: data.station_country ?? DEFAULTS.stationCountry,
         stationCity: data.station_city ?? DEFAULTS.stationCity,
@@ -79,6 +81,7 @@ export function useSystemSettings(): UseSystemSettingsReturn {
 
       setPrices(prev => {
         const byFuel = new Map(prev.map(p => [p.fuelType, p]));
+        let normalizedGuatemalaPrice = false;
         (Object.keys(PRICE_KEY_MAP) as FuelType[]).forEach((fuelType) => {
           const priceKey = PRICE_KEY_MAP[fuelType];
           const nameKey = NAME_KEY_MAP[fuelType];
@@ -86,14 +89,22 @@ export function useSystemSettings(): UseSystemSettingsReturn {
           const ptsName = nameKey && data[nameKey] ? String(data[nameKey]).trim() : '';
           const existing = byFuel.get(fuelType);
           if ((!isNaN(parsed) && parsed > 0) || ptsName) {
+            let resolvedPrice = !isNaN(parsed) && parsed > 0 ? parsed : (existing?.price ?? 0);
+            if ((data.station_country ?? DEFAULTS.stationCountry) === 'Guatemala' && resolvedPrice >= 100) {
+              resolvedPrice /= 100;
+              normalizedGuatemalaPrice = true;
+            }
             byFuel.set(fuelType, {
               fuelType,
-              price: !isNaN(parsed) && parsed > 0 ? parsed : (existing?.price ?? 0),
+              price: resolvedPrice,
               name: ptsName || existing?.name,
               lastUpdated: existing?.lastUpdated ?? 'PTS-2',
             });
           }
         });
+        setPriceWarning(normalizedGuatemalaPrice
+          ? 'El PTS-2/reportes usan centavos en al menos un precio. GasNova lo interpretó en moneda decimal; confirme los precios en Config. Precios.'
+          : null);
         const order: FuelType[] = ['Regular Unleaded', 'Premium Unleaded', 'Diesel', 'Kerosene', 'LPG'];
         return order.filter(ft => byFuel.has(ft)).map(ft => byFuel.get(ft)!);
       });
@@ -110,5 +121,5 @@ export function useSystemSettings(): UseSystemSettingsReturn {
     await api.updateSystemSetting(key, value);
   };
 
-  return { settings, prices, setPrices, updateSetting, saveSetting, refetch: load };
+  return { settings, prices, priceWarning, setPrices, updateSetting, saveSetting, refetch: load };
 }

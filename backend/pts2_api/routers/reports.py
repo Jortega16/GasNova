@@ -49,15 +49,12 @@ def pump_transactions(
     client: PTS2Client = Depends(get_pts2_client),
 ) -> CommandResponse:
     """Obtiene transacciones del surtidor dentro del intervalo de fechas indicado."""
-    try:
-        records = client.reports.get_pump_transactions(
-            pump_id=pump_id,
-            date_time_start=date_time_start,
-            date_time_end=date_time_end,
-        )
-        return CommandResponse(data=[record.model_dump(by_alias=True, exclude_none=True) for record in records])
-    finally:
-        client.close()
+    records = client.reports.get_pump_transactions(
+        pump_id=pump_id,
+        date_time_start=date_time_start,
+        date_time_end=date_time_end,
+    )
+    return CommandResponse(data=[record.model_dump(by_alias=True, exclude_none=True) for record in records])
 
 
 @router.get(
@@ -84,15 +81,12 @@ def tank_measurements(
     client: PTS2Client = Depends(get_pts2_client),
 ) -> CommandResponse:
     """Recupera mediciones del tanque filtradas por tanque y rango de fechas."""
-    try:
-        records = client.reports.get_tank_measurements(
-            tank_id=tank_id,
-            date_time_start=date_time_start,
-            date_time_end=date_time_end,
-        )
-        return CommandResponse(data=[record.model_dump(by_alias=True, exclude_none=True) for record in records])
-    finally:
-        client.close()
+    records = client.reports.get_tank_measurements(
+        tank_id=tank_id,
+        date_time_start=date_time_start,
+        date_time_end=date_time_end,
+    )
+    return CommandResponse(data=[record.model_dump(by_alias=True, exclude_none=True) for record in records])
 
 
 @router.get(
@@ -119,16 +113,13 @@ def in_tank_deliveries(
     client: PTS2Client = Depends(get_pts2_client),
 ) -> CommandResponse:
     """Devuelve entregas internas en tanque dentro de un rango de fechas."""
-    try:
-        return CommandResponse(
-            data=client.reports.get_in_tank_deliveries(
-                tank_id=tank_id,
-                date_time_start=date_time_start,
-                date_time_end=date_time_end,
-            )
+    return CommandResponse(
+        data=client.reports.get_in_tank_deliveries(
+            tank_id=tank_id,
+            date_time_start=date_time_start,
+            date_time_end=date_time_end,
         )
-    finally:
-        client.close()
+    )
 
 
 @router.get(
@@ -150,14 +141,11 @@ def alerts(
     client: PTS2Client = Depends(get_pts2_client),
 ) -> CommandResponse:
     """Obtiene registros de alertas del controlador en el rango de fechas dado."""
-    try:
-        records = client.reports.get_alert_records(
-            date_time_start=date_time_start,
-            date_time_end=date_time_end,
-        )
-        return CommandResponse(data=[record.model_dump(by_alias=True, exclude_none=True) for record in records])
-    finally:
-        client.close()
+    records = client.reports.get_alert_records(
+        date_time_start=date_time_start,
+        date_time_end=date_time_end,
+    )
+    return CommandResponse(data=[record.model_dump(by_alias=True, exclude_none=True) for record in records])
 
 
 @router.get(
@@ -179,11 +167,8 @@ def gps(
     client: PTS2Client = Depends(get_pts2_client),
 ) -> CommandResponse:
     """Recupera registros GPS del PTS-2 en el intervalo especificado."""
-    try:
-        records = client.reports.get_gps_records(
-            date_time_start=date_time_start,
-            date_time_end=date_time_end,
-        )
-        return CommandResponse(data=[record.model_dump(by_alias=True, exclude_none=True) for record in records])
-    finally:
-        client.close()
+    records = client.reports.get_gps_records(
+        date_time_start=date_time_start,
+        date_time_end=date_time_end,
+    )
+    return CommandResponse(data=[record.model_dump(by_alias=True, exclude_none=True) for record in records])

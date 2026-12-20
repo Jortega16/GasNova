@@ -20,11 +20,11 @@ def build_retry(total: int, backoff_factor: float = 0.3) -> Retry:
     return Retry(
         total=retries,
         connect=retries,
-        read=retries,
-        status=retries,
+        read=0,
+        status=0,
         backoff_factor=backoff_factor,
         status_forcelist=(408, 429, 500, 502, 503, 504),
-        allowed_methods=frozenset({"POST"}),
+        allowed_methods=frozenset(),
         raise_on_status=False,
     )
 

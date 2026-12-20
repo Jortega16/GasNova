@@ -68,7 +68,7 @@ export default function ShiftCloseConfirmModal({
     setOpeningCountersLocal(seed);
 
     const fetchAll = async () => {
-      let openingMap = { ...seed };
+      const openingMap = { ...seed };
       // Sin snapshot de apertura no se puede calcular PTS turno = cierre − apertura.
       if (Object.keys(openingMap).length === 0 && shiftDetails.shiftId) {
         const cap = await api.captureShiftOpeningCounters(shiftDetails.shiftId).catch(() => null);
@@ -369,12 +369,19 @@ export default function ShiftCloseConfirmModal({
                             {r.ptsDelta != null ? r.ptsDelta.toFixed(3) : '—'}
                           </td>
                           <td className="px-3 py-1.5 text-right font-mono text-slate-600">{r.vol.toFixed(3)}</td>
-                          <td className={`px-3 py-1.5 text-right font-bold ${
-                            diff == null ? 'text-slate-400' :
-                            diff === 0 ? 'text-emerald-600' : Math.abs(diff) < 0.05 ? 'text-emerald-600' :
-                            diff > 0 ? 'text-amber-600' : 'text-red-600'
-                          }`}>
-                            {diff == null ? '—' : `${diff >= 0 ? '+' : ''}${diff.toFixed(3)}`}
+                          <td className="px-3 py-1.5 text-right">
+                            <span className={`font-bold ${
+                              diff == null ? 'text-slate-400' :
+                              Math.abs(diff) < 0.05 ? 'text-emerald-600' :
+                              diff > 0 ? 'text-red-600' : 'text-amber-600'
+                            }`}>
+                              {diff == null ? '—' : `${diff >= 0 ? '+' : ''}${diff.toFixed(3)}`}
+                            </span>
+                            {diff != null && Math.abs(diff) >= 0.05 && (
+                              <span className={`block text-[9px] font-bold uppercase tracking-wide ${diff > 0 ? 'text-red-500' : 'text-amber-500'}`}>
+                                {diff > 0 ? 'Faltante' : 'Exceso'}
+                              </span>
+                            )}
                           </td>
                         </tr>
                       );
@@ -383,7 +390,7 @@ export default function ShiftCloseConfirmModal({
                 </table>
               </div>
               <p className="text-[10px] text-slate-400 px-1">
-                PTS turno = contador al cierre − contador al abrir (fin del turno anterior). Dif. = PTS turno − ventas del sistema ({unit}).
+                PTS turno = contador al cierre − contador al abrir (fin del turno anterior). Dif. = PTS turno − ventas del sistema ({unit}). Faltante = se despachó más de lo que se vendió/cobró en el sistema.
               </p>
               {missingOpening && !countersLoading && (
                 <p className="text-[11px] font-bold text-rose-600 px-1">

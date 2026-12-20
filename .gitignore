@@ -17,3 +17,8 @@ node_modules/
 .vite/
 coverage/
 *.pdf
+.run/
+
+# Browser test artifacts
+frontend/test-results/
+frontend/playwright-report/
