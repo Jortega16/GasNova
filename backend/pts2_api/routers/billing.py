@@ -85,6 +85,7 @@ class BillingReceiverInput(BaseModel):
 
 class BillingEmitRequest(BaseModel):
     document_type: str = Field(default="03", description="01=Factura, 03=Tiquete/Boleta")
+    country_code: Optional[str] = Field(default=None, description="Override opcional: CR o PE")
     lines: list[BillingLineInput] = Field(min_length=1)
     receiver: Optional[BillingReceiverInput] = None
     payment_method: str = "01"
@@ -481,9 +482,19 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
     if doc_type not in ("01", "03"):
         raise HTTPException(status_code=400, detail="document_type debe ser '01' (Factura) o '03' (Tiquete/Boleta).")
 
+    effective_country = (
+        req.country_code.strip().upper()
+        if req.country_code and req.country_code.strip().upper() in ("CR", "PE")
+        else cfg["country_code"]
+    )
+    effective_currency = (
+        cfg["currency"]
+        if effective_country == cfg["country_code"]
+        else ("PEN" if effective_country == "PE" else "CRC")
+    )
     receiver = req.receiver.model_dump() if req.receiver else {}
     total_amount = sum(float(l.amount) for l in req.lines)
-    _validate_local_fiscal_rules(cfg["country_code"], doc_type, total_amount, receiver)
+    _validate_local_fiscal_rules(effective_country, doc_type, total_amount, receiver)
 
     idem_key = _derive_idempotency_key(req)
     existing = db.query(FiscalDocument).filter(FiscalDocument.idempotency_key == idem_key).first()
@@ -497,11 +508,11 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
             "print_result": print_res,
         }
 
-    mappings = get_fuel_mapping_dict(db, cfg["country_code"])
+    mappings = get_fuel_mapping_dict(db, effective_country)
     lines_dicts = [l.model_dump() for l in req.lines]
     payload = build_orba_payload(
-        country_code=cfg["country_code"],
-        currency=cfg["currency"],
+        country_code=effective_country,
+        currency=effective_currency,
         default_serie=cfg["default_serie"],
         document_type=doc_type,
         lines=lines_dicts,
@@ -523,11 +534,11 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
             shift_id=req.shift_id,
             pump_transaction_ids=[l.pump_transaction_id for l in req.lines if l.pump_transaction_id],
             source_trx_ids=[l.trx_id for l in req.lines if l.trx_id],
-            country_code=cfg["country_code"],
+            country_code=effective_country,
             environment="STAG" if cfg["es_prueba"] else "PROD",
             document_type=doc_type,
             serie=cfg["default_serie"],
-            currency=cfg["currency"],
+            currency=effective_currency,
             condition_of_sale=req.condition_of_sale,
             credit_days=req.credit_days,
             payment_method=req.payment_method,
@@ -538,7 +549,7 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
             receiver_json=payload["cliente"],
             emitter_json=emitter_snapshot,
             lines_json=payload["detalle"],
-            totals_json=_default_local_totals(lines_dicts, cfg["country_code"], cfg["currency"]),
+            totals_json=_default_local_totals(lines_dicts, effective_country, effective_currency),
             status="pending_emit",
         )
         db.add(doc)

@@ -22,6 +22,7 @@ import PumpCountersModal from './components/PumpCountersModal';
 import NozzleTransactionsModal from './components/NozzleTransactionsModal';
 import FiscalCheckoutModal, { type CheckoutLineDraft } from './components/FiscalCheckoutModal';
 import FiscalDocumentsModal from './components/FiscalDocumentsModal';
+import { BILLING_CONFIG_UPDATED_EVENT } from './components/BillingSettingsSection';
 import type { BillingConfig } from './api/types';
 import { getPrintStationId } from './printStation';
 import { useSystemSettings } from './hooks/useSystemSettings';
@@ -264,10 +265,8 @@ export default function App() {
   // Facturación electrónica (FacturacionOrba CR / PE)
   const [billingConfig, setBillingConfig] = useState<BillingConfig | null>(null);
   const [fiscalCheckoutDraft, setFiscalCheckoutDraft] = useState<{
-    dispenserId: number;
-    fuelType: FuelType;
-    trxIds: string[];
     lines: CheckoutLineDraft[];
+    onDone?: () => void;
   } | null>(null);
   const [showFiscalDocuments, setShowFiscalDocuments] = useState<boolean>(false);
 
@@ -2658,6 +2657,15 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    const onBillingUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<BillingConfig>).detail;
+      if (detail) setBillingConfig(detail);
+    };
+    window.addEventListener(BILLING_CONFIG_UPDATED_EVENT, onBillingUpdated);
+    return () => window.removeEventListener(BILLING_CONFIG_UPDATED_EVENT, onBillingUpdated);
+  }, []);
+
   // Keep active shift operator synchronized with logged-in user
   useEffect(() => {
     if (currentUser) {
@@ -3863,26 +3871,29 @@ export default function App() {
                   'LPG': prices.find(p => p.fuelType === 'LPG')?.price || 3.50,
                 }}
                 onCollectSelected={(dispenserId, fuelType, trxIds) => {
-                  if (billingConfig?.enabled) {
-                    const disp = dispensers.find(d => d.id === dispenserId);
-                    const nozzle = disp?.nozzles.find(n => n.fuelType === fuelType);
-                    const idSet = new Set(trxIds);
-                    const lines: CheckoutLineDraft[] = (nozzle?.pendingTransactions || [])
-                      .filter(t => idSet.has(t.id))
-                      .map(t => ({
-                        trx_id: t.id,
-                        pump_id: dispenserId,
-                        pump_name: `Cara ${dispenserId}`,
-                        fuel_type: fuelType,
-                        volume: t.volume,
-                        amount: t.amount,
-                      }));
-                    if (lines.length > 0) {
-                      setFiscalCheckoutDraft({ dispenserId, fuelType, trxIds, lines });
-                      return;
-                    }
+                  const disp = dispensers.find(d => d.id === dispenserId);
+                  const nozzle = disp?.nozzles.find(n => n.fuelType === fuelType);
+                  const idSet = new Set(trxIds);
+                  const lines: CheckoutLineDraft[] = (nozzle?.pendingTransactions || [])
+                    .filter(t => idSet.has(t.id))
+                    .map(t => ({
+                      trx_id: t.id,
+                      pump_id: dispenserId,
+                      pump_name: `Cara ${dispenserId}`,
+                      fuel_type: fuelType,
+                      volume: t.volume,
+                      amount: t.amount,
+                    }));
+                  if (lines.length > 0) {
+                    setFiscalCheckoutDraft({ lines });
+                    return;
                   }
                   handleProcessSelectedNozzleTrxs(dispenserId, fuelType, trxIds, 'Ticket');
+                }}
+                onCollectLines={(lines, onDone) => {
+                  if (lines.length > 0) {
+                    setFiscalCheckoutDraft({ lines, onDone });
+                  }
                 }}
                 onOpenFiscalDocuments={() => setShowFiscalDocuments(true)}
                 completedTransactions={transactions}
@@ -4229,31 +4240,68 @@ export default function App() {
         buildCombinedNozzleTransaction={buildCombinedNozzleTransaction}
         autoConsolidateEnabled={systemSettings.autoConsolidateEnabled}
         autoConsolidateMinutes={systemSettings.autoConsolidateMinutes}
+        onOpenFiscalCheckout={(lines) => setFiscalCheckoutDraft({ lines })}
       />
 
-      {billingConfig && fiscalCheckoutDraft && (
-        <FiscalCheckoutModal
-          open={Boolean(fiscalCheckoutDraft)}
-          config={billingConfig}
-          lines={fiscalCheckoutDraft.lines}
-          shiftId={shiftDetails.shiftId}
-          cashierName={currentUser?.name}
-          printStationId={getPrintStationId()}
-          currencySymbol={currencySymbol}
-          onClose={() => setFiscalCheckoutDraft(null)}
-          onConfirmed={({ documentType, fiscalDoc }) => {
-            handleProcessSelectedNozzleTrxs(
-              fiscalCheckoutDraft.dispenserId,
-              fiscalCheckoutDraft.fuelType,
-              fiscalCheckoutDraft.trxIds,
-              documentType === '01' ? 'Factura' : 'Ticket',
-              fiscalDoc.receiver?.rznSocial || fiscalDoc.receiver?.name,
-              fiscalDoc.receiver?.numDoc || fiscalDoc.receiver?.identification,
-              fiscalDoc.consecutive || fiscalDoc.fiscal_key || undefined,
-            );
-          }}
-        />
-      )}
+      {fiscalCheckoutDraft && (() => {
+        const inferredCountry: 'CR' | 'PE' = (systemSettings.stationCountry || '').toLowerCase().includes('per') ? 'PE' : 'CR';
+        const effectiveBillingConfig: BillingConfig = billingConfig || {
+          enabled: false,
+          base_url: 'https://facturasbx.solucionesorba.com',
+          api_key_masked: '',
+          has_api_key: false,
+          country_code: inferredCountry,
+          es_prueba: true,
+          default_serie: 'W01',
+          currency: inferredCountry === 'PE' ? 'PEN' : 'CRC',
+          auto_emit: true,
+          auto_print: true,
+          emitter_profile: null,
+          sandbox_url: 'https://facturasbx.solucionesorba.com',
+          prod_url: 'https://platform.facturacionorba.com',
+          fuel_mappings: [],
+        };
+        return (
+          <FiscalCheckoutModal
+            open={Boolean(fiscalCheckoutDraft)}
+            config={effectiveBillingConfig}
+            lines={fiscalCheckoutDraft.lines}
+            shiftId={shiftDetails.shiftId}
+            cashierName={currentUser?.name}
+            printStationId={getPrintStationId()}
+            currencySymbol={currencySymbol}
+            onClose={() => setFiscalCheckoutDraft(null)}
+            onConfirmed={({ documentType, fiscalDoc }) => {
+              const groups = new Map<string, { dispenserId: number; fuelType: FuelType; trxIds: string[] }>();
+              for (const line of fiscalCheckoutDraft.lines) {
+                const key = `${line.pump_id}::${line.fuel_type}`;
+                const g = groups.get(key) || {
+                  dispenserId: line.pump_id,
+                  fuelType: line.fuel_type as FuelType,
+                  trxIds: [],
+                };
+                g.trxIds.push(line.trx_id);
+                groups.set(key, g);
+              }
+              const clientName = fiscalDoc.receiver?.rznSocial || fiscalDoc.receiver?.name;
+              const clientRuc = fiscalDoc.receiver?.numDoc || fiscalDoc.receiver?.identification;
+              const docNumber = fiscalDoc.consecutive || fiscalDoc.fiscal_key || undefined;
+              groups.forEach((g) => {
+                handleProcessSelectedNozzleTrxs(
+                  g.dispenserId,
+                  g.fuelType,
+                  g.trxIds,
+                  documentType === '01' ? 'Factura' : 'Ticket',
+                  clientName,
+                  clientRuc,
+                  docNumber,
+                );
+              });
+              fiscalCheckoutDraft.onDone?.();
+            }}
+          />
+        );
+      })()}
 
       <FiscalDocumentsModal
         open={showFiscalDocuments}

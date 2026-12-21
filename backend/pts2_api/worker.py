@@ -264,10 +264,15 @@ async def scheduled_price_worker() -> None:
             apply_scheduled_prices_cycle()
             process_fiscal_outbox_cycle()
             from .ingestion import retry_closures
+            from .routers.reconciliation import run_automatic_reconciliation_cycle
             with SessionLocal() as db:
                 client = build_pts2_client(db)
                 try:
                     retry_closures(db, client)
+                    try:
+                        run_automatic_reconciliation_cycle(db, client)
+                    except Exception as rec_exc:
+                        logger.warning("Automatic reconciliation skipped due to error: %s", rec_exc)
                 finally:
                     client.close()
         except Exception as exc:

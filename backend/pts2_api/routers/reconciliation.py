@@ -1,17 +1,41 @@
-"""Explicit preview/apply workflow. Never rewrites closed ledgers silently."""
-from datetime import datetime
+"""Explicit preview/apply workflow + configurable automatic/manual reconciliation mode."""
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta
 from typing import Literal
 from uuid import uuid4
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+
 from ..database import get_db
 from ..dependencies import get_pts2_client
-from ..models import (DeviceUnit, ControllerEvent, PendingTransaction, PumpTransaction,
-                      Reconciliation, ReconciliationAudit, TankMeasurement)
-from ..ingestion import digest, ingest, sale_identity, unit_for, factor
+from ..ingestion import digest, factor, ingest, sale_identity, unit_for
+from ..models import (
+    ControllerEvent,
+    DeviceUnit,
+    PendingTransaction,
+    PumpTransaction,
+    Reconciliation,
+    ReconciliationAudit,
+    SystemSetting,
+    TankMeasurement,
+)
+
+logger = logging.getLogger("pts2_api.reconciliation")
 
 router = APIRouter(tags=['reconciliation'])
+
+RECONCILIATION_DEFAULTS = {
+    "reconciliation_mode": "automatic",
+    "reconciliation_interval_minutes": "15",
+    "reconciliation_lookback_hours": "24",
+    "reconciliation_last_run_at": "",
+    "reconciliation_last_summary": "",
+}
 
 
 def actor(request):
@@ -19,6 +43,93 @@ def actor(request):
     if user.get('role') not in ('Admin', 'Manager'):
         raise HTTPException(403, 'Se requiere Admin o Manager')
     return user['username']
+
+
+def _upsert_setting(db: Session, key: str, value: str) -> None:
+    row = db.query(SystemSetting).filter(SystemSetting.key == key).first()
+    if row is None:
+        db.add(SystemSetting(key=key, value=value))
+    else:
+        row.value = value
+
+
+def get_reconciliation_config(db: Session) -> dict:
+    """Lee la configuración de conciliación (automática por defecto)."""
+    keys = list(RECONCILIATION_DEFAULTS.keys())
+    rows = db.query(SystemSetting).filter(SystemSetting.key.in_(keys)).all()
+    values = {**RECONCILIATION_DEFAULTS, **{r.key: r.value for r in rows if r.value is not None}}
+    mode = (values.get("reconciliation_mode") or "automatic").strip().lower()
+    if mode not in ("automatic", "manual"):
+        mode = "automatic"
+    try:
+        interval_minutes = max(1, min(1440, int(values.get("reconciliation_interval_minutes") or 15)))
+    except ValueError:
+        interval_minutes = 15
+    try:
+        lookback_hours = max(1, min(168, int(values.get("reconciliation_lookback_hours") or 24)))
+    except ValueError:
+        lookback_hours = 24
+    last_summary = None
+    raw_summary = values.get("reconciliation_last_summary") or ""
+    if raw_summary:
+        try:
+            last_summary = json.loads(raw_summary)
+        except Exception:
+            last_summary = None
+    return {
+        "mode": mode,
+        "interval_minutes": interval_minutes,
+        "lookback_hours": lookback_hours,
+        "last_run_at": values.get("reconciliation_last_run_at") or None,
+        "last_summary": last_summary,
+    }
+
+
+def save_reconciliation_config(
+    db: Session,
+    *,
+    mode: str,
+    interval_minutes: int,
+    lookback_hours: int,
+    actor_name: str,
+) -> dict:
+    before = get_reconciliation_config(db)
+    _upsert_setting(db, "reconciliation_mode", mode)
+    _upsert_setting(db, "reconciliation_interval_minutes", str(interval_minutes))
+    _upsert_setting(db, "reconciliation_lookback_hours", str(lookback_hours))
+    db.add(ReconciliationAudit(
+        id=str(uuid4()),
+        reconciliation_id="reconciliation-mode",
+        actor=actor_name,
+        before={"mode": before["mode"], "interval_minutes": before["interval_minutes"], "lookback_hours": before["lookback_hours"]},
+        after={"mode": mode, "interval_minutes": interval_minutes, "lookback_hours": lookback_hours},
+    ))
+    db.commit()
+    return get_reconciliation_config(db)
+
+
+class ReconciliationConfigInput(BaseModel):
+    mode: Literal["automatic", "manual"]
+    interval_minutes: int = Field(default=15, ge=1, le=1440)
+    lookback_hours: int = Field(default=24, ge=1, le=168)
+
+
+@router.get('/sync/reconciliation/config')
+def get_config(db: Session = Depends(get_db)):
+    return {'data': get_reconciliation_config(db)}
+
+
+@router.put('/sync/reconciliation/config')
+def update_config(body: ReconciliationConfigInput, request: Request, db: Session = Depends(get_db)):
+    who = actor(request)
+    updated = save_reconciliation_config(
+        db,
+        mode=body.mode,
+        interval_minutes=body.interval_minutes,
+        lookback_hours=body.lookback_hours,
+        actor_name=who,
+    )
+    return {'data': updated}
 
 
 class UnitInput(BaseModel):
@@ -78,25 +189,31 @@ def locate(db, key, data):
         return None
 
 
-@router.post('/sync/reconciliation/preview')
-def preview(body: PreviewInput, request: Request, db: Session = Depends(get_db), client=Depends(get_pts2_client)):
-    actor(request)
-    if body.date_time_start >= body.date_time_end:
-        raise HTTPException(422, 'El inicio debe ser anterior al fin')
-    filters = {'DateTimeStart': body.date_time_start.strftime('%Y-%m-%dT%H:%M:%S'),
-               'DateTimeEnd': body.date_time_end.strftime('%Y-%m-%dT%H:%M:%S')}
-    records = client.request_data('ReportGetPumpTransactions', dict(filters, Pump=body.pump_id))
+def _build_preview_record(
+    db: Session,
+    client,
+    *,
+    controller_id: str,
+    date_time_start: datetime,
+    date_time_end: datetime,
+    pump_id: int = 0,
+) -> tuple[Reconciliation, list[dict]]:
+    filters = {
+        'DateTimeStart': date_time_start.strftime('%Y-%m-%dT%H:%M:%S'),
+        'DateTimeEnd': date_time_end.strftime('%Y-%m-%dT%H:%M:%S'),
+    }
+    records = client.request_data('ReportGetPumpTransactions', dict(filters, Pump=pump_id))
     if isinstance(records, dict):
         records = records.get('Transactions', records.get('Records', []))
-    evidence = [('UploadPumpTransaction', data, 'SD') for data in records]
+    evidence = [('UploadPumpTransaction', data, 'SD') for data in (records or [])]
     measurements = client.request_data('ReportGetTankMeasurements', dict(filters, Tank=0))
     if isinstance(measurements, dict):
         measurements = measurements.get('Measurements', measurements.get('Records', []))
-    evidence.extend(('UploadTankMeasurement', data, 'SD') for data in measurements)
-    for event in db.query(ControllerEvent).filter_by(controller_id=body.controller_id, status='Review').all():
+    evidence.extend(('UploadTankMeasurement', data, 'SD') for data in (measurements or []))
+    for event in db.query(ControllerEvent).filter_by(controller_id=controller_id, status='Review').all():
         try:
             stamp = datetime.fromisoformat(event.payload['DateTime'])
-            if not body.date_time_start <= stamp <= body.date_time_end:
+            if not date_time_start <= stamp <= date_time_end:
                 continue
         except (ValueError, KeyError, TypeError):
             continue
@@ -108,7 +225,7 @@ def preview(body: PreviewInput, request: Request, db: Session = Depends(get_db),
         if marker in seen:
             continue
         seen.add(marker)
-        key = sale_identity(body.controller_id, data) if kind == 'UploadPumpTransaction' else None
+        key = sale_identity(controller_id, data) if kind == 'UploadPumpTransaction' else None
         row = locate(db, key, data) if key else None
         unit = unit_for(db, data.get('Pump', 0)) if key else None
         reason, actionable = 'Faltante', True
@@ -129,24 +246,28 @@ def preview(body: PreviewInput, request: Request, db: Session = Depends(get_db),
         proposals.append({'id': marker, 'kind': kind, 'source': source, 'reason': reason,
                           'actionable': actionable, 'sale_key': key, 'unit': unit,
                           'before': snapshot(row), 'proposed': data})
-    record = Reconciliation(id=str(uuid4()), proposals={'controller_id': body.controller_id, 'items': proposals})
+    record = Reconciliation(id=str(uuid4()), proposals={'controller_id': controller_id, 'items': proposals})
     db.add(record)
     db.commit()
-    return {'data': {'id': record.id, 'proposals': proposals}}
+    return record, proposals
 
 
-@router.post('/sync/reconciliation/{reconciliation_id}/apply')
-def apply(reconciliation_id: str, body: ApplyInput, request: Request, db: Session = Depends(get_db)):
-    who = actor(request)
+def _apply_proposals(
+    db: Session,
+    reconciliation_id: str,
+    proposal_ids: list[str],
+    *,
+    actor_name: str,
+) -> list[str]:
     record = db.query(Reconciliation).filter_by(id=reconciliation_id).with_for_update().first()
     if not record:
         raise HTTPException(404, 'Conciliación inexistente')
     items = {p['id']: p for p in record.proposals['items']}
-    if not set(body.proposal_ids) <= items.keys():
+    if not set(proposal_ids) <= items.keys():
         raise HTTPException(422, 'Selección ajena a la vista previa')
     applied = []
     try:
-        for pid in dict.fromkeys(body.proposal_ids):
+        for pid in dict.fromkeys(proposal_ids):
             audit_id = digest([reconciliation_id, pid])
             if db.get(ReconciliationAudit, audit_id):
                 applied.append(pid)
@@ -177,17 +298,115 @@ def apply(reconciliation_id: str, body: ApplyInput, request: Request, db: Sessio
                 row.status = 'Review'
                 result = snapshot(row)
             else:
-                event_id = digest([record.proposals['controller_id'], p['kind'], data])
-                prior = db.get(ControllerEvent, event_id)
                 event = ingest(db, record.proposals['controller_id'], {'Type': p['kind'], 'Data': data}, source='reconciliation', commit=False)
                 result = {'event_id': event.id, 'status': event.status, 'requires_payment_shift_review': True}
-            db.add(ReconciliationAudit(id=audit_id, reconciliation_id=reconciliation_id, actor=who, before=p['before'], after=result))
+            db.add(ReconciliationAudit(id=audit_id, reconciliation_id=reconciliation_id, actor=actor_name, before=p['before'], after=result))
             applied.append(pid)
         db.commit()
     except Exception:
         db.rollback()
         raise
+    return applied
+
+
+def run_automatic_reconciliation_cycle(
+    db: Session,
+    client,
+    *,
+    force: bool = False,
+    actor_name: str = "auto-reconciliation",
+) -> dict:
+    """Ejecuta conciliación automática usando el mismo motor seguro preview/apply."""
+    cfg = get_reconciliation_config(db)
+    if not force and cfg["mode"] != "automatic":
+        return {"ran": False, "skipped": True, "reason": "manual_mode"}
+
+    now = datetime.now()
+    if not force and cfg["last_run_at"]:
+        try:
+            last_dt = datetime.fromisoformat(cfg["last_run_at"])
+            if (now - last_dt).total_seconds() < cfg["interval_minutes"] * 60:
+                return {"ran": False, "skipped": True, "reason": "interval_not_elapsed"}
+        except ValueError:
+            pass
+
+    cid_row = db.get(SystemSetting, "pts2_controller_id")
+    controller_id = (cid_row.value if cid_row and cid_row.value else "configured-controller")
+    start_dt = now - timedelta(hours=cfg["lookback_hours"])
+    stamp = now.isoformat(timespec="seconds")
+
+    try:
+        record, proposals = _build_preview_record(
+            db,
+            client,
+            controller_id=controller_id,
+            date_time_start=start_dt,
+            date_time_end=now,
+            pump_id=0,
+        )
+        actionable_ids = [p["id"] for p in proposals if p["actionable"]]
+        applied = (
+            _apply_proposals(db, record.id, actionable_ids, actor_name=actor_name)
+            if actionable_ids
+            else []
+        )
+        summary = {
+            "ran": True,
+            "ok": True,
+            "at": stamp,
+            "reconciliation_id": record.id,
+            "controller_id": controller_id,
+            "total_proposals": len(proposals),
+            "actionable": len(actionable_ids),
+            "applied": len(applied),
+            "error": None,
+        }
+    except Exception as exc:
+        logger.warning("Conciliación automática falló: %s", exc)
+        summary = {
+            "ran": True,
+            "ok": False,
+            "at": stamp,
+            "total_proposals": 0,
+            "actionable": 0,
+            "applied": 0,
+            "error": str(exc)[:400],
+        }
+
+    _upsert_setting(db, "reconciliation_last_run_at", stamp)
+    _upsert_setting(db, "reconciliation_last_summary", json.dumps(summary, ensure_ascii=False))
+    db.commit()
+    return summary
+
+
+@router.post('/sync/reconciliation/preview')
+def preview(body: PreviewInput, request: Request, db: Session = Depends(get_db), client=Depends(get_pts2_client)):
+    actor(request)
+    if body.date_time_start >= body.date_time_end:
+        raise HTTPException(422, 'El inicio debe ser anterior al fin')
+    record, proposals = _build_preview_record(
+        db,
+        client,
+        controller_id=body.controller_id,
+        date_time_start=body.date_time_start,
+        date_time_end=body.date_time_end,
+        pump_id=body.pump_id,
+    )
+    return {'data': {'id': record.id, 'proposals': proposals}}
+
+
+@router.post('/sync/reconciliation/{reconciliation_id}/apply')
+def apply(reconciliation_id: str, body: ApplyInput, request: Request, db: Session = Depends(get_db)):
+    who = actor(request)
+    applied = _apply_proposals(db, reconciliation_id, body.proposal_ids, actor_name=who)
     return {'data': {'applied': applied}}
+
+
+@router.post('/sync/reconciliation/run-auto')
+def run_auto_now(request: Request, db: Session = Depends(get_db), client=Depends(get_pts2_client)):
+    who = actor(request)
+    summary = run_automatic_reconciliation_cycle(db, client, force=True, actor_name=who)
+    return {'data': summary}
 
 
 @router.get('/sync/reconciliation/events')

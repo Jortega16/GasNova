@@ -3,6 +3,8 @@ import { CheckCircle2, FileCheck2, Loader2, RefreshCw, Save, ShieldCheck, AlertT
 import { api } from '../api';
 import type { BillingConfig, FuelFiscalMappingItem } from '../api/types';
 
+export const BILLING_CONFIG_UPDATED_EVENT = 'gasnova-billing-config-updated';
+
 export default function BillingSettingsSection() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -83,7 +85,10 @@ export default function BillingSettingsSection() {
         setFeedback({ kind: 'err', text: res.error || 'No se pudo guardar la configuración.' });
         return;
       }
-      if (res.data) applyConfig(res.data);
+      if (res.data) {
+        applyConfig(res.data);
+        window.dispatchEvent(new CustomEvent(BILLING_CONFIG_UPDATED_EVENT, { detail: res.data }));
+      }
       setApiKeyInput('');
       setFeedback({
         kind: 'ok',
@@ -112,7 +117,10 @@ export default function BillingSettingsSection() {
         setFeedback({ kind: 'err', text: res.error || 'No se pudo sincronizar con FacturacionOrba.' });
         return;
       }
-      if (res.data) applyConfig(res.data);
+      if (res.data) {
+        applyConfig(res.data);
+        window.dispatchEvent(new CustomEvent(BILLING_CONFIG_UPDATED_EVENT, { detail: res.data }));
+      }
       setFeedback({ kind: 'ok', text: 'Perfil fiscal sincronizado correctamente desde FacturacionOrba.' });
     } finally {
       setSyncing(false);

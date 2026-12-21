@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { CheckCircle2, Loader2, Printer, Receipt, Search, X, AlertTriangle, Car } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Loader2, Printer, Receipt, Search, X, AlertTriangle, Car, Info } from 'lucide-react';
 import { api, printFiscalReceiptWindow } from '../api';
 import type { BillingConfig, FiscalDocumentRecord } from '../api/types';
 
@@ -29,12 +29,46 @@ interface FiscalCheckoutModalProps {
   }) => void;
 }
 
-const PAYMENT_OPTIONS = [
+const PAYMENT_OPTIONS_CR = [
   { code: '01', label: 'Efectivo' },
   { code: '02', label: 'Tarjeta' },
-  { code: '04', label: 'Transferencia / SINPE' },
+  { code: '04', label: 'SINPE / Transferencia' },
   { code: '03', label: 'Cheque' },
 ];
+
+const PAYMENT_OPTIONS_PE = [
+  { code: '01', label: 'Efectivo' },
+  { code: '02', label: 'Tarjeta' },
+  { code: '04', label: 'Transferencia / Yape / Plin' },
+  { code: '03', label: 'Cheque' },
+];
+
+const CR_ID_TYPES = [
+  { code: '01', label: 'Cédula Física (9 díg.)' },
+  { code: '02', label: 'Cédula Jurídica (10 díg.)' },
+  { code: '03', label: 'DIMEX (11-12 díg.)' },
+  { code: '04', label: 'NITE (10 díg.)' },
+];
+
+const PE_ID_TYPES = [
+  { code: '6', label: 'RUC (11 díg.)' },
+  { code: '1', label: 'DNI (8 díg.)' },
+  { code: '4', label: 'Carnet de Extranjería' },
+  { code: '7', label: 'Pasaporte' },
+];
+
+function inferCrIdType(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 10) return '02';
+  if (digits.length === 11 || digits.length === 12) return '03';
+  return '01';
+}
+
+function fuelShortLabel(ft: string): string {
+  if (ft === 'Regular Unleaded') return 'Regular';
+  if (ft === 'Premium Unleaded') return 'Súper';
+  return ft;
+}
 
 export default function FiscalCheckoutModal({
   open,
@@ -47,11 +81,33 @@ export default function FiscalCheckoutModal({
   onClose,
   onConfirmed,
 }: FiscalCheckoutModalProps) {
-  const isPe = config.country_code === 'PE';
-  const totalAmount = lines.reduce((acc, l) => acc + l.amount, 0);
+  const syncedCountry = config.emitter_profile?.tenant?.country_code;
+  const countryLocked = syncedCountry === 'CR' || syncedCountry === 'PE';
+  const orbaReady = Boolean(config.enabled && config.has_api_key);
+
+  const [activeCountry, setActiveCountry] = useState<'CR' | 'PE'>(
+    countryLocked ? (syncedCountry as 'CR' | 'PE') : (config.country_code || 'CR'),
+  );
+  const isPe = activeCountry === 'PE';
+  const effectiveCurrency = isPe ? 'PEN' : 'CRC';
+  const displayCur = isPe ? 'S/' : (currencySymbol || '₡');
+  const paymentOptions = isPe ? PAYMENT_OPTIONS_PE : PAYMENT_OPTIONS_CR;
+
+  const totalAmount = useMemo(() => lines.reduce((acc, l) => acc + l.amount, 0), [lines]);
+  const totalVolume = useMemo(() => lines.reduce((acc, l) => acc + l.volume, 0), [lines]);
   const peAnonBlocked = isPe && totalAmount >= 700;
 
+  const taxPreview = useMemo(() => {
+    if (isPe) {
+      const gravado = totalAmount / 1.18;
+      const igv = totalAmount - gravado;
+      return { base: gravado, tax: igv, label: 'IGV (18%)', baseLabel: 'Op. Gravada' };
+    }
+    return { base: totalAmount, tax: 0, label: 'IVA (0% Ley 8114)', baseLabel: 'Subtotal' };
+  }, [isPe, totalAmount]);
+
   const [docType, setDocType] = useState<'03' | '01'>('03');
+  const [idType, setIdType] = useState<string>(isPe ? '1' : '01');
   const [identification, setIdentification] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -59,7 +115,6 @@ export default function FiscalCheckoutModal({
   const [address, setAddress] = useState('');
   const [activityCode, setActivityCode] = useState('');
   const [activities, setActivities] = useState<Array<{ code: string; name: string }>>([]);
-  const [idType, setIdType] = useState('');
   const [plate, setPlate] = useState('');
   const [conditionOfSale, setConditionOfSale] = useState<'01' | '02'>('01');
   const [creditDays, setCreditDays] = useState(15);
@@ -70,22 +125,45 @@ export default function FiscalCheckoutModal({
   const [emittedDoc, setEmittedDoc] = useState<{
     doc: FiscalDocumentRecord;
     contingency: boolean;
+    localOnly: boolean;
     printOk: boolean | null;
     printMsg?: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (countryLocked) {
+      setActiveCountry(syncedCountry as 'CR' | 'PE');
+    } else if (config.country_code) {
+      setActiveCountry(config.country_code);
+    }
+  }, [countryLocked, syncedCountry, config.country_code]);
+
+  useEffect(() => {
+    if (isPe) {
+      setIdType(docType === '01' ? '6' : '1');
+    } else {
+      setIdType(identification.trim() ? inferCrIdType(identification) : '01');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCountry, docType]);
 
   if (!open) return null;
 
   const handleLookup = async () => {
     const clean = identification.trim();
     if (!clean) return;
+    if (!orbaReady) {
+      setError('FacturacionOrba no está conectado: ingresa los datos del cliente manualmente.');
+      return;
+    }
     setLookingUp(true);
     setError(null);
     try {
       const res = await api.lookupBillingCustomer(clean);
       if (res.ok && res.data?.found) {
         setName(res.data.name || '');
-        setIdType(res.data.identification_type || '');
+        if (res.data.identification_type) setIdType(res.data.identification_type);
+        else if (!isPe) setIdType(inferCrIdType(clean));
         if (res.data.email) setEmail(res.data.email);
         if (res.data.phone) setPhone(res.data.phone);
         if (res.data.address) setAddress(res.data.address);
@@ -105,24 +183,128 @@ export default function FiscalCheckoutModal({
     const targetDocType = overrideDocType ?? docType;
     setError(null);
 
-    if (isPe && targetDocType === '03' && totalAmount >= 700 && (anonymous || !identification.trim())) {
-      setError('En Perú, toda Boleta de S/ 700.00 o más requiere ingresar el DNI/RUC del cliente.');
-      return;
-    }
-    if (isPe && targetDocType === '01' && (identification.trim().length !== 11 || !name.trim())) {
-      setError('Para Factura Electrónica en Perú ingresa un RUC de 11 dígitos y razón social.');
-      return;
-    }
-    if (!isPe && targetDocType === '01' && (!identification.trim() || !name.trim() || !email.includes('@'))) {
-      setError('Para Factura Electrónica en Costa Rica ingresa cédula, nombre y correo electrónico.');
-      return;
+    const cleanId = identification.trim();
+    const cleanDigits = cleanId.replace(/\D/g, '');
+
+    if (isPe) {
+      if (targetDocType === '03' && totalAmount >= 700 && (anonymous || !cleanId || cleanId === '00000000')) {
+        setError('En Perú, toda Boleta de S/ 700.00 o más requiere ingresar el DNI/CE/RUC del cliente.');
+        return;
+      }
+      if (targetDocType === '01' && (cleanDigits.length !== 11 || !name.trim())) {
+        setError('Para Factura Electrónica en Perú ingresa un RUC válido de 11 dígitos y razón social.');
+        return;
+      }
+      if (!anonymous && targetDocType === '03' && cleanId && idType === '1' && cleanDigits.length !== 8) {
+        setError('El DNI en Perú debe tener 8 dígitos.');
+        return;
+      }
+    } else {
+      if (targetDocType === '01') {
+        if (!cleanId || cleanId === '00000000') {
+          setError('Para Factura Electrónica en Costa Rica ingresa la cédula del receptor.');
+          return;
+        }
+        if (!name.trim()) {
+          setError('Para Factura Electrónica en Costa Rica ingresa el nombre o razón social.');
+          return;
+        }
+        if (!email.trim() || !email.includes('@')) {
+          setError('Para Factura Electrónica en Costa Rica ingresa un correo electrónico válido.');
+          return;
+        }
+      }
     }
 
     setSubmitting(true);
     try {
-      const paymentLabel = PAYMENT_OPTIONS.find((p) => p.code === paymentMethod)?.label || 'Efectivo';
+      const paymentLabel = paymentOptions.find((p) => p.code === paymentMethod)?.label || 'Efectivo';
+
+      // Modo local cuando FacturacionOrba aún no está habilitado / sin API Key
+      if (!orbaReady) {
+        const refNumber = `LOC-${Date.now().toString().slice(-8)}`;
+        const localDoc: FiscalDocumentRecord = {
+          id: 0,
+          idempotency_key: refNumber,
+          shift_id: shiftId || null,
+          country_code: activeCountry,
+          environment: 'LOCAL',
+          document_type: targetDocType,
+          consecutive: refNumber,
+          fiscal_key: '',
+          currency: effectiveCurrency,
+          condition_of_sale: conditionOfSale,
+          credit_days: conditionOfSale === '02' ? creditDays : 0,
+          payment_method: paymentMethod,
+          payment_label: paymentLabel,
+          vehicle_plate: isPe ? plate.trim().toUpperCase() : '',
+          cashier_name: cashierName || '',
+          pump_label: Array.from(new Set(lines.map(l => l.pump_name))).join(', '),
+          receiver: anonymous
+            ? { name: 'Clientes Varios', identification: '00000000', identification_type: isPe ? '1' : '01' }
+            : {
+                identification_type: idType,
+                identification: cleanId,
+                name: name.trim() || 'Clientes Varios',
+                email: email.trim(),
+                phone: phone.trim(),
+                address: address.trim(),
+                activity_code: activityCode.trim(),
+              },
+          emitter: config.emitter_profile?.tenant
+            ? {
+                name: config.emitter_profile.tenant.name || '',
+                identification: config.emitter_profile.tenant.identification || '',
+              }
+            : {},
+          lines: lines.map((l) => ({
+            description: fuelShortLabel(l.fuel_type),
+            fuel_type: l.fuel_type,
+            quantity: l.volume,
+            unit_measure: isPe ? 'GLL' : 'L',
+            unit_price: l.volume > 0 ? l.amount / l.volume : l.amount,
+            total_line: l.amount,
+          })),
+          totals: {
+            subtotal_gravado: isPe ? taxPreview.base.toFixed(2) : '0.00',
+            subtotal_no_sujeto: isPe ? '0.00' : taxPreview.base.toFixed(2),
+            tax_total: taxPreview.tax.toFixed(2),
+            grand_total: totalAmount.toFixed(2),
+            document_title:
+              targetDocType === '01'
+                ? 'FACTURA ELECTRÓNICA'
+                : isPe
+                ? 'BOLETA DE VENTA ELECTRÓNICA'
+                : 'TIQUETE ELECTRÓNICO',
+          },
+          status: 'contingency_retry',
+          attempts: 0,
+          created_at: new Date().toISOString(),
+        };
+
+        const printRes = await api.printFiscalReceipt(
+          localDoc as unknown as Record<string, unknown>,
+          printStationId || null,
+        );
+        onConfirmed({
+          documentType: targetDocType,
+          paymentLabel,
+          fiscalDoc: localDoc,
+          contingency: true,
+        });
+        setEmittedDoc({
+          doc: localDoc,
+          contingency: true,
+          localOnly: true,
+          printOk: printRes.ok,
+          printMsg: printRes.ok ? undefined : (printRes.error || 'Tiquetera no disponible'),
+        });
+        return;
+      }
+
       const res = await api.emitFiscalDocument({
         document_type: targetDocType,
+        country_code: activeCountry,
         lines: lines.map((l) => ({
           trx_id: l.trx_id,
           pump_id: l.pump_id,
@@ -135,12 +317,12 @@ export default function FiscalCheckoutModal({
           ? undefined
           : {
               identification_type: idType || undefined,
-              identification: identification.trim() || undefined,
+              identification: cleanId || undefined,
               name: name.trim() || undefined,
               email: email.trim() || undefined,
               phone: phone.trim() || undefined,
               address: address.trim() || undefined,
-              activity_code: activityCode || undefined,
+              activity_code: activityCode.trim() || undefined,
             },
         payment_method: paymentMethod,
         payment_label: paymentLabel,
@@ -168,6 +350,7 @@ export default function FiscalCheckoutModal({
       setEmittedDoc({
         doc: res.data,
         contingency,
+        localOnly: false,
         printOk: res.print_result ? res.print_result.ok : null,
         printMsg: res.print_result?.message,
       });
@@ -177,7 +360,7 @@ export default function FiscalCheckoutModal({
   };
 
   if (emittedDoc) {
-    const { doc, contingency, printOk, printMsg } = emittedDoc;
+    const { doc, contingency, localOnly, printOk, printMsg } = emittedDoc;
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
         <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 text-white shadow-2xl">
@@ -189,10 +372,16 @@ export default function FiscalCheckoutModal({
             )}
             <div>
               <h3 className="text-base font-black">
-                {contingency ? 'Cobrado en contingencia offline' : 'Comprobante emitido'}
+                {localOnly
+                  ? 'Cobrado con comprobante local'
+                  : contingency
+                  ? 'Cobrado en contingencia offline'
+                  : 'Comprobante emitido'}
               </h3>
               <p className="text-xs text-slate-400">
-                {contingency
+                {localOnly
+                  ? `Ref.: ${doc.consecutive} (conecta Orba en Ajustes → Facturación para envío fiscal)`
+                  : contingency
                   ? 'Sin conexión con Orba. Se reintentará automáticamente sin duplicar.'
                   : doc.consecutive || doc.fiscal_key}
               </p>
@@ -214,8 +403,16 @@ export default function FiscalCheckoutModal({
             <button
               type="button"
               onClick={async () => {
-                const r = await api.reprintFiscalDocument(doc.id, printStationId || null);
-                if (!r.ok) printFiscalReceiptWindow(doc);
+                if (doc.id > 0) {
+                  const r = await api.reprintFiscalDocument(doc.id, printStationId || null);
+                  if (!r.ok) printFiscalReceiptWindow(doc);
+                } else {
+                  const r = await api.printFiscalReceipt(
+                    doc as unknown as Record<string, unknown>,
+                    printStationId || null,
+                  );
+                  if (!r.ok) printFiscalReceiptWindow(doc);
+                }
               }}
               className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3 py-2.5 text-xs font-bold hover:bg-blue-500 cursor-pointer"
             >
@@ -244,38 +441,101 @@ export default function FiscalCheckoutModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
       <div
-        className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 text-white shadow-2xl overflow-hidden"
+        className="w-full max-w-xl rounded-2xl border border-slate-700 bg-slate-900 text-white shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Receipt className="h-4 w-4 text-blue-400" />
             <div>
-              <h3 className="text-sm font-black">Cobro Fiscal ({isPe ? '🇵🇪 SUNAT' : '🇨🇷 Hacienda v4.4'})</h3>
+              <h3 className="text-sm font-black">
+                Facturar / Cobrar ({isPe ? '🇵🇪 Perú · SUNAT UBL 2.1' : '🇨🇷 Costa Rica · Hacienda v4.4'})
+              </h3>
               <p className="text-[10px] text-slate-400">
-                {lines.length} {lines.length === 1 ? 'despacho' : 'despachos'} · Total {currencySymbol}{totalAmount.toFixed(2)}
-                {config.es_prueba ? ' · SANDBOX' : ''}
+                {lines.length} {lines.length === 1 ? 'despacho' : 'despachos'} · {totalVolume.toFixed(3)} {isPe ? 'GLL' : 'L'} · Total {displayCur}{totalAmount.toFixed(2)}
+                {orbaReady && config.es_prueba ? ' · SANDBOX' : ''}
               </p>
             </div>
           </div>
-          <button onClick={onClose} className="text-slate-400 hover:text-white cursor-pointer">
+          <button onClick={onClose} aria-label="Cerrar facturación" className="text-slate-400 hover:text-white cursor-pointer">
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-4 p-5 max-h-[80vh] overflow-y-auto">
+        <div className="space-y-3.5 p-5 max-h-[82vh] overflow-y-auto">
+          {!orbaReady && (
+            <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
+              <Info className="h-4 w-4 shrink-0 mt-0.5 text-amber-400" />
+              <span>
+                FacturacionOrba aún no está habilitado/conectado en <strong>Ajustes → Facturación</strong>. Se registrará el cobro e imprimirá el comprobante local con todos los datos fiscales ingresados.
+              </span>
+            </div>
+          )}
+
+          {/* Selector de país cuando no está fijado por perfil sincronizado */}
+          {!countryLocked && (
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveCountry('CR')}
+                className={`rounded-xl border py-1.5 text-[11px] font-bold cursor-pointer ${
+                  !isPe ? 'border-emerald-500 bg-emerald-600/20 text-emerald-200' : 'border-slate-700 bg-slate-800/60 text-slate-400'
+                }`}
+              >
+                🇨🇷 Costa Rica (Hacienda v4.4)
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveCountry('PE')}
+                className={`rounded-xl border py-1.5 text-[11px] font-bold cursor-pointer ${
+                  isPe ? 'border-rose-500 bg-rose-600/20 text-rose-200' : 'border-slate-700 bg-slate-800/60 text-slate-400'
+                }`}
+              >
+                🇵🇪 Perú (SUNAT UBL 2.1)
+              </button>
+            </div>
+          )}
+
+          {/* Resumen de transacciones seleccionadas + desglose fiscal */}
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs space-y-1.5">
+            <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
+              {lines.map((l) => (
+                <div key={l.trx_id} className="flex items-center justify-between text-[11px] text-slate-300">
+                  <span className="truncate">
+                    {l.pump_name} · {fuelShortLabel(l.fuel_type)} ({l.volume.toFixed(3)} {isPe ? 'GLL' : 'L'})
+                  </span>
+                  <span className="font-mono font-bold text-white">{displayCur}{l.amount.toFixed(2)}</span>
+                </div>
+              ))}
+            </div>
+            <div className="border-t border-slate-800 pt-1.5 grid grid-cols-3 gap-2 text-[10px]">
+              <div>
+                <span className="text-slate-500 block">{taxPreview.baseLabel}</span>
+                <span className="font-mono font-bold text-slate-200">{displayCur}{taxPreview.base.toFixed(2)}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">{taxPreview.label}</span>
+                <span className="font-mono font-bold text-slate-200">{displayCur}{taxPreview.tax.toFixed(2)}</span>
+              </div>
+              <div className="text-right">
+                <span className="text-slate-500 block">TOTAL</span>
+                <span className="font-mono font-black text-emerald-400 text-xs">{displayCur}{totalAmount.toFixed(2)}</span>
+              </div>
+            </div>
+          </div>
+
           {/* Botón rápido de 1 clic */}
           <button
             type="button"
             disabled={submitting || peAnonBlocked}
             onClick={() => emitNow('03', true)}
-            className="w-full rounded-xl bg-emerald-600 py-3 text-xs font-black text-white shadow-lg hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
+            className="w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-black text-white shadow-lg hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
           >
-            {isPe ? 'Boleta rápida — Clientes Varios' : 'Tiquete Electrónico rápido (1 clic)'} · {currencySymbol}{totalAmount.toFixed(2)}
+            {isPe ? 'Boleta rápida — Clientes Varios' : 'Tiquete Electrónico rápido (1 clic)'} · {displayCur}{totalAmount.toFixed(2)}
           </button>
           {peAnonBlocked && (
             <p className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-[11px] text-amber-200">
-              Boleta ≥ S/ 700.00 en Perú: ingresa el DNI o RUC del cliente para emitir.
+              Boleta ≥ S/ 700.00 en Perú: ingresa el DNI, CE o RUC del cliente para emitir.
             </p>
           )}
 
@@ -305,20 +565,35 @@ export default function FiscalCheckoutModal({
             </button>
           </div>
 
-          {/* Lookup de cliente */}
-          <div className="flex gap-2">
+          {/* Tipo y número de identificación + lookup */}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-[175px_1fr_auto]">
+            <select
+              value={idType}
+              onChange={(e) => setIdType(e.target.value)}
+              className="rounded-xl border border-slate-700 bg-slate-800 px-2.5 py-2 text-xs text-white focus:border-blue-500 focus:outline-none"
+            >
+              {(isPe ? PE_ID_TYPES : CR_ID_TYPES).map((t) => (
+                <option key={t.code} value={t.code}>{t.label}</option>
+              ))}
+            </select>
             <input
               value={identification}
-              onChange={(e) => setIdentification(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setIdentification(v);
+                if (!isPe && v.replace(/\D/g, '').length >= 9) {
+                  setIdType(inferCrIdType(v));
+                }
+              }}
               onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleLookup(); } }}
-              placeholder={isPe ? 'RUC (11 díg.) o DNI (8 díg.)' : 'Cédula física o jurídica'}
-              className="flex-1 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+              placeholder={isPe ? 'RUC (11 díg.) / DNI (8 díg.)' : 'Cédula física o jurídica'}
+              className="rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
             />
             <button
               type="button"
               onClick={handleLookup}
               disabled={lookingUp}
-              className="flex items-center gap-1 rounded-xl bg-slate-700 px-3 py-2 text-xs font-bold hover:bg-slate-600 cursor-pointer"
+              className="flex items-center justify-center gap-1 rounded-xl bg-slate-700 px-3 py-2 text-xs font-bold hover:bg-slate-600 cursor-pointer"
             >
               {lookingUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
               Buscar
@@ -328,7 +603,7 @@ export default function FiscalCheckoutModal({
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="Nombre / Razón social del cliente"
+            placeholder="Nombre completo / Razón social del cliente"
             className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
           />
 
@@ -337,7 +612,7 @@ export default function FiscalCheckoutModal({
               type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder={!isPe && docType === '01' ? 'Correo electrónico (obligatorio)' : 'Correo electrónico (opcional)'}
+              placeholder={!isPe && docType === '01' ? 'Correo electrónico (obligatorio FE CR)' : 'Correo electrónico (opcional)'}
               className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
             />
             {isPe ? (
@@ -346,7 +621,7 @@ export default function FiscalCheckoutModal({
                 <input
                   value={plate}
                   onChange={(e) => setPlate(e.target.value.toUpperCase())}
-                  placeholder="Placa / Matrícula (opc.)"
+                  placeholder="Placa / Matrícula (attr. 7000)"
                   className="w-full rounded-xl border border-slate-700 bg-slate-800 pl-8 pr-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
                 />
               </div>
@@ -360,16 +635,38 @@ export default function FiscalCheckoutModal({
             )}
           </div>
 
-          {!isPe && activities.length > 0 && (
-            <select
-              value={activityCode}
-              onChange={(e) => setActivityCode(e.target.value)}
-              className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white focus:border-blue-500 focus:outline-none"
-            >
-              {activities.map((a) => (
-                <option key={a.code} value={a.code}>{a.code} — {a.name}</option>
-              ))}
-            </select>
+          <input
+            value={address}
+            onChange={(e) => setAddress(e.target.value)}
+            placeholder={isPe ? 'Dirección fiscal del cliente (recomendada en Factura)' : 'Dirección del receptor (opcional)'}
+            className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+          />
+
+          {/* Actividad económica del receptor (Costa Rica v4.4) */}
+          {!isPe && (
+            <div className="space-y-1.5">
+              <label className="block text-[10px] font-bold uppercase text-slate-400">
+                Actividad económica del receptor (CR v4.4 — 6 dígitos)
+              </label>
+              {activities.length > 0 ? (
+                <select
+                  value={activityCode}
+                  onChange={(e) => setActivityCode(e.target.value)}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white focus:border-blue-500 focus:outline-none"
+                >
+                  {activities.map((a) => (
+                    <option key={a.code} value={a.code}>{a.code} — {a.name}</option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  value={activityCode}
+                  onChange={(e) => setActivityCode(e.target.value.replace(/[^\d.]/g, '').slice(0, 10))}
+                  placeholder="Ej. 492301 (opcional si no es contribuyente)"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                />
+              )}
+            </div>
           )}
 
           {/* Condición y medio de pago */}
@@ -381,7 +678,7 @@ export default function FiscalCheckoutModal({
                 onChange={(e) => setPaymentMethod(e.target.value)}
                 className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white"
               >
-                {PAYMENT_OPTIONS.map((p) => (
+                {paymentOptions.map((p) => (
                   <option key={p.code} value={p.code}>{p.label}</option>
                 ))}
               </select>

@@ -99,6 +99,20 @@ interface PosDashboardViewProps {
    * el carrito agrupa por eso antes de llamar (misma ruta que ya usaba el
    * modal de transacciones por manguera: handleProcessSelectedNozzleTrxs). */
   onCollectSelected: (dispenserId: number, fuelType: FuelType, trxIds: string[]) => void;
+  /** Cobra/factura un lote completo de líneas (incluso de varias caras o
+   * combustibles) en un solo flujo de facturación. `onDone` limpia la selección
+   * únicamente cuando el cajero confirma el cobro (no al cancelar). */
+  onCollectLines?: (
+    lines: Array<{
+      trx_id: string;
+      pump_id: number;
+      pump_name: string;
+      fuel_type: FuelType;
+      volume: number;
+      amount: number;
+    }>,
+    onDone: () => void,
+  ) => void;
   /** Ventas YA cobradas del turno (mismo estado `transactions` de App.tsx,
    * ya no están en pendingTransactions) — el modal de Historial muestra
    * estas, no las pendientes. */
@@ -126,6 +140,7 @@ export default function PosDashboardView({
   searchQuery = '',
   activePrices,
   onCollectSelected,
+  onCollectLines,
   completedTransactions,
   onPreAuthorize,
   preAuthAvailable = true,
@@ -235,6 +250,28 @@ export default function PosDashboardView({
   // que ya hacía el flujo anterior de transacciones por manguera.
   const collectLines = (lines: SaleLine[]) => {
     if (lines.length === 0) return;
+    const clearLines = () => {
+      setSelectedSaleIds(prev => {
+        const next = new Set(prev);
+        lines.forEach(l => next.delete(l.id));
+        return next;
+      });
+    };
+    if (onCollectLines) {
+      setSummaryId(null);
+      onCollectLines(
+        lines.map(l => ({
+          trx_id: l.id,
+          pump_id: l.dispenserId,
+          pump_name: `Cara ${l.dispenserId}`,
+          fuel_type: l.fuelType,
+          volume: l.volume,
+          amount: l.amount,
+        })),
+        clearLines,
+      );
+      return;
+    }
     const groups = new Map<string, { dispenserId: number; fuelType: FuelType; trxIds: string[] }>();
     for (const line of lines) {
       const key = `${line.dispenserId}::${line.fuelType}`;
@@ -243,11 +280,7 @@ export default function PosDashboardView({
       groups.set(key, g);
     }
     groups.forEach(g => onCollectSelected(g.dispenserId, g.fuelType, g.trxIds));
-    setSelectedSaleIds(prev => {
-      const next = new Set(prev);
-      lines.forEach(l => next.delete(l.id));
-      return next;
-    });
+    clearLines();
   };
 
   const collectAllSales = () => collectLines(sales);
@@ -501,7 +534,7 @@ export default function PosDashboardView({
               onClick={collectAllSales}
               className="w-full bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-500 hover:to-blue-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-sans font-bold text-xs py-2.5 rounded-lg cursor-pointer transition-all shadow-lg"
             >
-              Cobrar todas de Cara {selected?.id ?? '—'} ({sales.length} {sales.length === 1 ? 'venta' : 'ventas'} · {currencySymbol}{totalAmount.toFixed(2)})
+              Cobrar / Facturar Cara {selected?.id ?? '—'} ({sales.length} {sales.length === 1 ? 'venta' : 'ventas'} · {currencySymbol}{totalAmount.toFixed(2)})
             </button>
 
             {/* ── Ventas a cobrar: combinadas de una o varias caras. La X
@@ -533,7 +566,7 @@ export default function PosDashboardView({
                   onClick={collectSelectedSales}
                   className="w-full bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-500 hover:to-blue-600 text-white font-sans font-bold text-[11px] py-2 rounded-lg cursor-pointer transition-all shadow-lg"
                 >
-                  Cobrar seleccionadas ({toCollect.length} · {currencySymbol}{selectedTotal.toFixed(2)})
+                  Cobrar / Facturar seleccionadas ({toCollect.length} · {currencySymbol}{selectedTotal.toFixed(2)})
                 </button>
               </div>
             )}
@@ -686,10 +719,10 @@ export default function PosDashboardView({
                     ))}
                   </ul>
                   <button
-                    onClick={collectSelectedSales}
+                    onClick={() => collectLines(sales.filter(t => isSelected(t.id)))}
                     className="w-full bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-500 hover:to-blue-600 text-white font-sans font-bold text-xs py-2.5 rounded-lg cursor-pointer transition-all shadow-lg"
                   >
-                    Cobrar ({selectedSaleIds.size} {selectedSaleIds.size === 1 ? 'venta' : 'ventas'} · {currencySymbol}{selectedTotal.toFixed(2)})
+                    Cobrar / Facturar ({sales.filter(t => isSelected(t.id)).length} {sales.filter(t => isSelected(t.id)).length === 1 ? 'venta' : 'ventas'} · {currencySymbol}{sales.filter(t => isSelected(t.id)).reduce((s, t) => s + t.amount, 0).toFixed(2)})
                   </button>
                 </div>
               )}

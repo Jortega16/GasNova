@@ -34,6 +34,11 @@ DEFAULT_SETTINGS = {
     "auto_authorize_on_nozzle_up": "false",
     "auto_consolidate_enabled": "true",
     "auto_consolidate_minutes": "5",
+    "reconciliation_mode": "automatic",
+    "reconciliation_interval_minutes": "15",
+    "reconciliation_lookback_hours": "24",
+    "reconciliation_last_run_at": "",
+    "reconciliation_last_summary": "",
 }
 
 # Cambiar cualquiera de estas claves reconecta el cliente PTS-2 de inmediato,

@@ -310,6 +310,7 @@ export interface FiscalDocumentRecord {
 
 export interface EmitFiscalPayload {
   document_type: '01' | '03';
+  country_code?: 'CR' | 'PE';
   lines: Array<{
     trx_id?: string;
     pump_transaction_id?: number;

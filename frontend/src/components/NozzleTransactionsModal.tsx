@@ -31,6 +31,14 @@ interface NozzleTransactionsModalProps {
   ) => NozzleTransaction;
   autoConsolidateEnabled?: boolean;
   autoConsolidateMinutes?: number;
+  onOpenFiscalCheckout?: (lines: Array<{
+    trx_id: string;
+    pump_id: number;
+    pump_name: string;
+    fuel_type: FuelType;
+    volume: number;
+    amount: number;
+  }>) => void;
 }
 
 const NozzleTransactionsModal: React.FC<NozzleTransactionsModalProps> = ({
@@ -48,6 +56,7 @@ const NozzleTransactionsModal: React.FC<NozzleTransactionsModalProps> = ({
   buildCombinedNozzleTransaction,
   autoConsolidateEnabled = true,
   autoConsolidateMinutes = 5,
+  onOpenFiscalCheckout,
 }) => {
   const [selectedTrx, setSelectedTrx] = useState<NozzleTransaction | null>(null);
   const [selectedTrxIds, setSelectedTrxIds] = useState<string[]>([]);
@@ -451,6 +460,35 @@ const NozzleTransactionsModal: React.FC<NozzleTransactionsModalProps> = ({
                 {billingMode === 'none' && (
                   /* Choose Action mode (Process / Ticket / Invoice) */
                   <div className="space-y-2">
+                    {onOpenFiscalCheckout && (
+                      <button
+                        onClick={() => {
+                          const lines = activeTrxs.map(tx => ({
+                            trx_id: tx.id,
+                            pump_id: dispenserId,
+                            pump_name: `Cara ${dispenserId}`,
+                            fuel_type: fuelType,
+                            volume: tx.volume,
+                            amount: tx.amount,
+                          }));
+                          handleClose();
+                          onOpenFiscalCheckout(lines);
+                        }}
+                        className="w-full text-left p-2.5 bg-blue-600 hover:bg-blue-500 border border-blue-400/50 rounded-xl flex items-center justify-between transition-all group cursor-pointer shadow-lg"
+                      >
+                        <div className="flex items-center gap-3">
+                          <span className="p-1.5 rounded-lg bg-white/15 text-white">
+                            <FileText className="w-3.5 h-3.5" />
+                          </span>
+                          <div>
+                            <span className="font-sans font-black text-xs text-white block leading-tight">Facturar (CR / PE)</span>
+                            <span className="text-[9px] text-blue-100 leading-none">Comprobante electrónico completo e impresión térmica.</span>
+                          </div>
+                        </div>
+                        <span className="text-white transition-colors text-xs">➔</span>
+                      </button>
+                    )}
+
                     <button
                       onClick={() => {
                         onProcessSelectedNozzleTrxs(dispenserId, fuelType, activeIds, 'Bajada');

@@ -966,4 +966,17 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+
+  async printFiscalReceipt(
+    document: Record<string, unknown>,
+    printStationId?: string | null,
+  ): Promise<BackendApiResponse<{ ok: boolean; printer?: string; message?: string }>> {
+    return apiFetch("print/fiscal-receipt", {
+      method: "POST",
+      body: JSON.stringify({
+        document,
+        print_station_id: printStationId || null,
+      }),
+    });
+  },
 };

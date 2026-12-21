@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -8,11 +8,30 @@ import {
   FileSearch,
   Gauge,
   Loader2,
+  Play,
   RefreshCw,
+  Save,
   ShieldCheck,
 } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { MAX_DISPENSER_COUNT } from '../config';
+
+type ReconciliationMode = 'automatic' | 'manual';
+type ReconciliationConfig = {
+  mode: ReconciliationMode;
+  interval_minutes: number;
+  lookback_hours: number;
+  last_run_at: string | null;
+  last_summary: {
+    ran?: boolean;
+    ok?: boolean;
+    at?: string;
+    total_proposals?: number;
+    actionable?: number;
+    applied?: number;
+    error?: string | null;
+  } | null;
+};
 
 type Proposal = {
   id: string;
@@ -36,6 +55,65 @@ export default function ReconciliationPanel() {
   const [unit, setUnit] = useState('L');
   const [units, setUnits] = useState<{ pump_id: number; native_unit: string }[]>([]);
   const [events, setEvents] = useState<Record<string, unknown>[]>([]);
+  const [mode, setMode] = useState<ReconciliationMode>('automatic');
+  const [intervalMinutes, setIntervalMinutes] = useState<number>(15);
+  const [lookbackHours, setLookbackHours] = useState<number>(24);
+  const [recConfig, setRecConfig] = useState<ReconciliationConfig | null>(null);
+
+  const loadConfig = async () => {
+    const res = await apiFetch<ReconciliationConfig>('/sync/reconciliation/config');
+    if (res.ok && res.data) {
+      setRecConfig(res.data);
+      setMode(res.data.mode === 'manual' ? 'manual' : 'automatic');
+      setIntervalMinutes(res.data.interval_minutes || 15);
+      setLookbackHours(res.data.lookback_hours || 24);
+    }
+  };
+
+  useEffect(() => {
+    void loadConfig();
+    void (async () => {
+      const unitResponse = await apiFetch<typeof units>('/configuration/device-units');
+      if (unitResponse.ok) setUnits(unitResponse.data || []);
+      const eventResponse = await apiFetch<typeof events>('/sync/reconciliation/events');
+      if (eventResponse.ok) setEvents(eventResponse.data || []);
+    })();
+  }, []);
+
+  const saveModeConfig = () => execute(async () => {
+    const res = await apiFetch<ReconciliationConfig>('/sync/reconciliation/config', {
+      method: 'PUT',
+      body: JSON.stringify({
+        mode,
+        interval_minutes: intervalMinutes,
+        lookback_hours: lookbackHours,
+      }),
+    });
+    if (!res.ok || !res.data) throw new Error(res.error || 'No se pudo guardar el modo de conciliación');
+    setRecConfig(res.data);
+    setMode(res.data.mode);
+    setMessage(
+      res.data.mode === 'automatic'
+        ? `Conciliación automática activada (cada ${res.data.interval_minutes} min, ventana ${res.data.lookback_hours} h).`
+        : 'Conciliación manual activada. Solo se ejecutará cuando apliques una vista previa.',
+    );
+  });
+
+  const runAutoNow = () => execute(async () => {
+    const res = await apiFetch<NonNullable<ReconciliationConfig['last_summary']>>('/sync/reconciliation/run-auto', {
+      method: 'POST',
+    });
+    if (!res.ok || !res.data) throw new Error(res.error || 'No se pudo ejecutar la conciliación');
+    await loadConfig();
+    await consultPending();
+    if (res.data.ok === false) {
+      setMessage(`Error en conciliación: ${res.data.error || 'sin conexión con el controlador'}`);
+    } else {
+      setMessage(
+        `Conciliación completada: ${res.data.total_proposals ?? 0} propuestas encontradas, ${res.data.applied ?? 0} aplicadas.`,
+      );
+    }
+  });
 
   const execute = async (operation: () => Promise<void>) => {
     setBusy(true);
@@ -104,6 +182,10 @@ export default function ReconciliationPanel() {
           </p>
         </div>
         <div className="grid grid-cols-2 gap-2 sm:flex">
+          <div className={`rounded-xl border px-3 py-2 ${mode === 'automatic' ? 'border-emerald-300/30 bg-emerald-400/15' : 'border-slate-300/20 bg-white/10'}`}>
+            <p className="text-[9px] font-bold uppercase tracking-wider text-slate-300">Modo actual</p>
+            <p className="mt-0.5 text-sm font-extrabold">{mode === 'automatic' ? 'Automática' : 'Manual'}</p>
+          </div>
           <div className="rounded-xl border border-white/10 bg-white/5 px-3 py-2">
             <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">Unidades registradas</p>
             <p className="mt-0.5 font-mono text-lg font-bold">{units.length}</p>
@@ -116,6 +198,115 @@ export default function ReconciliationPanel() {
       </div>
 
       <div className="space-y-5 p-4 sm:p-5">
+        <article className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-extrabold text-slate-800">0. Modo de conciliación</h3>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                Por defecto está en <strong>Automática</strong>. Cambia a <strong>Manual</strong> si prefieres revisar y aplicar cada vista previa antes de conciliar.
+              </p>
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={runAutoNow}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-2 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50 disabled:opacity-50 cursor-pointer"
+              >
+                <Play className="h-3.5 w-3.5" />
+                Ejecutar ahora
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={saveModeConfig}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1b365d] px-3.5 py-2 text-[11px] font-bold text-white hover:bg-[#284a7d] disabled:opacity-50 cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5" />
+                Guardar modo
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => setMode('automatic')}
+              className={`rounded-xl border-2 p-3 text-left transition cursor-pointer ${
+                mode === 'automatic'
+                  ? 'border-emerald-500 bg-emerald-50'
+                  : 'border-slate-200 bg-white hover:border-slate-300'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold text-slate-800">Automática (Por defecto)</span>
+                {mode === 'automatic' && <span className="rounded-full bg-emerald-600 px-2 py-0.5 text-[9px] font-bold text-white">Activa</span>}
+              </div>
+              <p className="mt-1 text-[11px] text-slate-600">
+                El sistema revisa y concilia automáticamente contra el PTS-2 según el intervalo configurado, sin sobrescribir ventas ya cerradas.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMode('manual')}
+              className={`rounded-xl border-2 p-3 text-left transition cursor-pointer ${
+                mode === 'manual'
+                  ? 'border-[#1b365d] bg-blue-50'
+                  : 'border-slate-200 bg-white hover:border-slate-300'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold text-slate-800">Manual</span>
+                {mode === 'manual' && <span className="rounded-full bg-[#1b365d] px-2 py-0.5 text-[9px] font-bold text-white">Activa</span>}
+              </div>
+              <p className="mt-1 text-[11px] text-slate-600">
+                Solo concilia cuando un administrador genera la vista previa y aplica las propuestas seleccionadas abajo.
+              </p>
+            </button>
+          </div>
+
+          {mode === 'automatic' && (
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Intervalo (min)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={intervalMinutes}
+                  onChange={e => setIntervalMinutes(Math.max(1, Number(e.target.value) || 15))}
+                  className="h-9 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs font-bold text-slate-800"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Ventana (horas)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={168}
+                  value={lookbackHours}
+                  onChange={e => setLookbackHours(Math.max(1, Number(e.target.value) || 24))}
+                  className="h-9 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs font-bold text-slate-800"
+                />
+              </label>
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-400">Última ejecución</span>
+                <span className="mt-0.5 block font-mono text-[11px] text-slate-700">
+                  {recConfig?.last_run_at ? recConfig.last_run_at.replace('T', ' ').slice(0, 19) : 'Pendiente'}
+                </span>
+                {recConfig?.last_summary && (
+                  <span className={`block text-[10px] ${recConfig.last_summary.ok === false ? 'text-rose-600' : 'text-emerald-700'}`}>
+                    {recConfig.last_summary.ok === false
+                      ? `Error: ${recConfig.last_summary.error}`
+                      : `${recConfig.last_summary.applied ?? 0} aplicada(s) de ${recConfig.last_summary.total_proposals ?? 0}`}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </article>
+
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <article className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
             <div className="flex items-start gap-3">
