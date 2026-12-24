@@ -208,6 +208,26 @@ class SystemSetting(Base):
     value = Column(String(500), nullable=False)
 
 
+class BillingIntegration(Base):
+    """Configuración de facturación por empresa y ambiente."""
+    __tablename__ = "billing_integrations"
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(String(100), nullable=False, index=True)
+    name = Column(String(150), nullable=False)
+    environment = Column(String(12), nullable=False, default="sandbox")
+    endpoint = Column(String(500), nullable=False)
+    secret_ref = Column(String(150), nullable=True)
+    api_mode = Column(String(10), nullable=False, default="legacy")
+    series = Column(String(32), nullable=False, default="W01")
+    test_mode = Column(Boolean, nullable=False, default=True)
+    country_code = Column(String(4), nullable=False, default="CR")
+    currency = Column(String(8), nullable=False, default="CRC")
+    enabled = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    __table_args__ = (Index("uq_billing_integration_tenant_env", "tenant_id", "environment", unique=True),)
+
+
 class PendingTransaction(SaleIdentity, Base):
     """Registro de transacciones de manguera pendientes (despachos en cola transitoria)."""
 

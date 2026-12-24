@@ -19,11 +19,15 @@ from ..orba_client import (
     DEFAULT_ORBA_PROD_URL,
     DEFAULT_ORBA_SANDBOX_URL,
     OrbaClient,
+    OrbaError,
     OrbaRetryableError,
     OrbaValidationError,
     build_orba_payload,
+    build_orba_v2_payload,
     get_fuel_mapping_dict,
     get_orba_settings,
+    ORBA_AVAILABLE_COUNTRIES,
+    is_v2_api_key,
     mask_api_key,
     seed_fuel_fiscal_mappings,
     serialize_fuel_mapping,
@@ -33,6 +37,15 @@ from ..orba_client import (
 logger = logging.getLogger("pts2_api.billing")
 
 router = APIRouter(prefix="/billing", tags=["billing"])
+
+
+def _ensure_country_available(cfg: dict[str, Any]) -> None:
+    country = str(cfg.get("country_code") or "CR").upper()
+    if country not in ORBA_AVAILABLE_COUNTRIES:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Facturación Orba no disponible para {country}: faltan credenciales y pruebas de integración.",
+        )
 
 
 # ─── Schemas ──────────────────────────────────────────────────────────────────
@@ -49,16 +62,34 @@ class FuelMappingUpdateItem(BaseModel):
 
 
 class BillingConfigUpdate(BaseModel):
+    tenant_id: str = "default"
+    environment: str = "sandbox"
+    api_key: Optional[str] = None  # legado global; las nuevas integraciones usan secret_ref
     enabled: Optional[bool] = None
     base_url: Optional[str] = None
-    api_key: Optional[str] = None
+    secret_ref: Optional[str] = None
     country_code: Optional[str] = None
     es_prueba: Optional[bool] = None
     default_serie: Optional[str] = None
     currency: Optional[str] = None
     auto_emit: Optional[bool] = None
     auto_print: Optional[bool] = None
+    sync_profile: bool = False
     fuel_mappings: Optional[list[FuelMappingUpdateItem]] = None
+
+
+class BillingIntegrationInput(BaseModel):
+    tenant_id: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=150)
+    environment: str = "sandbox"
+    endpoint: str = Field(min_length=1, max_length=500)
+    api_key: Optional[str] = None
+    api_mode: str = "legacy"
+    series: str = "W01"
+    test_mode: bool = True
+    country_code: str = "CR"
+    currency: str = "CRC"
+    enabled: bool = True
 
 
 class BillingLineInput(BaseModel):
@@ -84,8 +115,9 @@ class BillingReceiverInput(BaseModel):
 
 
 class BillingEmitRequest(BaseModel):
+    tenant_id: str = "default"
+    environment: str = "sandbox"
     document_type: str = Field(default="03", description="01=Factura, 03=Tiquete/Boleta")
-    country_code: Optional[str] = Field(default=None, description="Override opcional: CR o PE")
     lines: list[BillingLineInput] = Field(min_length=1)
     receiver: Optional[BillingReceiverInput] = None
     payment_method: str = "01"
@@ -226,39 +258,103 @@ def serialize_fiscal_document(doc: FiscalDocument) -> dict[str, Any]:
 
 
 def _apply_orba_response_to_doc(db: Session, doc: FiscalDocument, data: dict[str, Any]) -> None:
-    fiscal = data.get("fiscal") or {}
-    doc.serie = str(data.get("serie") or doc.serie or "")
-    doc.correlativo = str(data.get("correlativo") or doc.correlativo or "")
-    doc.consecutive = str(fiscal.get("consecutive") or f"{doc.serie}-{doc.correlativo}".strip("-"))
-    doc.fiscal_key = str(fiscal.get("clave") or "")
-    doc.orba_document_id = fiscal.get("document_id") or doc.orba_document_id
-    doc.digest_hash = str(data.get("hash") or "")
-    doc.qr_string = str(data.get("qrstring") or "")
-    doc.cpe_query_url = str(data.get("cpequeryurl") or "")
-    doc.cpe_user = str(data.get("cpeuser") or "")
-    doc.cpe_pass = str(data.get("cpepass") or "")
-    doc.ticket_html_b64 = data.get("html") or doc.ticket_html_b64
-    if fiscal.get("emitter"):
-        doc.emitter_json = fiscal["emitter"]
-    if fiscal.get("totals"):
+    is_v2_resp = "fiscal_key" in data or ("id" in data and "fiscal" not in data)
+    if is_v2_resp:
+        doc.orba_document_id = data.get("id") or doc.orba_document_id
+        doc.consecutive = str(data.get("consecutive") or doc.consecutive or "")
+        doc.fiscal_key = str(data.get("fiscal_key") or doc.fiscal_key or "")
+        if "-" in doc.consecutive:
+            parts = doc.consecutive.split("-", 1)
+            doc.serie = parts[0]
+            doc.correlativo = parts[1]
+        elif doc.consecutive and not doc.serie:
+            doc.serie = doc.serie or ""
+
+        grand_total = str(data.get("total_amount") or (doc.totals_json or {}).get("grand_total") or "0.00")
+        tax_total = str(data.get("total_tax") or (doc.totals_json or {}).get("tax_total") or "0.00")
+        try:
+            sub_val = max(0.0, float(grand_total) - float(tax_total))
+            sub_str = f"{sub_val:.2f}"
+        except Exception:
+            sub_str = grand_total
+
+        doc_title = (
+            "NOTA DE CRÉDITO ELECTRÓNICA"
+            if doc.document_type == "07"
+            else (
+                "FACTURA ELECTRÓNICA"
+                if doc.document_type == "01"
+                else ("BOLETA DE VENTA ELECTRÓNICA" if doc.country_code == "PE" else "TIQUETE ELECTRÓNICO")
+            )
+        )
+        existing_totals = dict(doc.totals_json or {})
         doc.totals_json = {
-            **fiscal["totals"],
-            "tax_breakdown": fiscal.get("tax_breakdown") or [],
-            "legal_legend": fiscal.get("legal_legend") or "",
-            "document_title": fiscal.get("document_title") or "",
-            "schema_version": fiscal.get("schema_version") or "",
+            **existing_totals,
+            "subtotal_gravado": sub_str if doc.country_code == "PE" else "0.00",
+            "subtotal_no_sujeto": "0.00" if doc.country_code == "PE" else sub_str,
+            "tax_total": tax_total,
+            "grand_total": grand_total,
+            "currency": str(data.get("currency") or doc.currency),
+            "document_title": existing_totals.get("document_title") or doc_title,
+            "legal_legend": existing_totals.get("legal_legend")
+            or ("Autorizada mediante resolución N° MH-DGT-RES-0027-2024" if doc.country_code == "CR" else ""),
         }
-    if fiscal.get("lines"):
-        doc.lines_json = fiscal["lines"]
-    doc.response_payload = data
-    raw_status = str(fiscal.get("status") or "sent").lower()
-    if raw_status in ("accepted", "accepted_with_observations", "rejected"):
-        doc.status = raw_status
+
+        if not doc.qr_string:
+            if doc.country_code == "CR" and doc.fiscal_key:
+                doc.qr_string = doc.fiscal_key
+            elif doc.country_code == "PE" and doc.consecutive:
+                emitter_id = str((doc.emitter_json or {}).get("identification") or "")
+                rec = doc.receiver_json or {}
+                rec_type = str(rec.get("identification_type") or rec.get("tipoDoc") or "1")
+                rec_id = str(rec.get("identification") or rec.get("numDoc") or "00000000")
+                issue_raw = str(data.get("issue_date") or datetime.utcnow().isoformat())[:10]
+                doc.qr_string = f"{emitter_id}|{doc.document_type}|{doc.serie}|{doc.correlativo}|{tax_total}|{grand_total}|{issue_raw}|{rec_type}|{rec_id}|"
+
+        doc.response_payload = data
+        raw_status = str(data.get("status") or "sent").lower()
+        if raw_status in ("accepted", "accepted_with_observations", "rejected"):
+            doc.status = raw_status
+        else:
+            doc.status = "sent"
+        fiscal_resp = data.get("fiscal_response") or {}
+        doc.last_error = (fiscal_resp.get("last_error") or None) if doc.status == "rejected" else None
+        doc.next_retry_at = None
+        doc.emitted_at = datetime.utcnow()
     else:
-        doc.status = "sent"
-    doc.last_error = None
-    doc.next_retry_at = None
-    doc.emitted_at = datetime.utcnow()
+        fiscal = data.get("fiscal") or {}
+        doc.serie = str(data.get("serie") or doc.serie or "")
+        doc.correlativo = str(data.get("correlativo") or doc.correlativo or "")
+        doc.consecutive = str(fiscal.get("consecutive") or f"{doc.serie}-{doc.correlativo}".strip("-"))
+        doc.fiscal_key = str(fiscal.get("clave") or "")
+        doc.orba_document_id = fiscal.get("document_id") or doc.orba_document_id
+        doc.digest_hash = str(data.get("hash") or "")
+        doc.qr_string = str(data.get("qrstring") or "")
+        doc.cpe_query_url = str(data.get("cpequeryurl") or "")
+        doc.cpe_user = str(data.get("cpeuser") or "")
+        doc.cpe_pass = str(data.get("cpepass") or "")
+        doc.ticket_html_b64 = data.get("html") or doc.ticket_html_b64
+        if fiscal.get("emitter"):
+            doc.emitter_json = fiscal["emitter"]
+        if fiscal.get("totals"):
+            doc.totals_json = {
+                **fiscal["totals"],
+                "tax_breakdown": fiscal.get("tax_breakdown") or [],
+                "legal_legend": fiscal.get("legal_legend") or "",
+                "document_title": fiscal.get("document_title") or "",
+                "schema_version": fiscal.get("schema_version") or "",
+            }
+        if fiscal.get("lines"):
+            doc.lines_json = fiscal["lines"]
+        doc.response_payload = data
+        raw_status = str(fiscal.get("status") or "sent").lower()
+        if raw_status in ("accepted", "accepted_with_observations", "rejected"):
+            doc.status = raw_status
+        else:
+            doc.status = "sent"
+        doc.last_error = None
+        doc.next_retry_at = None
+        doc.emitted_at = datetime.utcnow()
 
     # Vincular transacciones de GasNova al comprobante oficial
     official_number = doc.consecutive or doc.correlativo or doc.fiscal_key
@@ -309,7 +405,7 @@ def _emit_against_orba(
     cfg: dict[str, Any],
     *,
     payload: dict[str, Any],
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, int | None]:
     doc.attempts = (doc.attempts or 0) + 1
     doc.request_payload = payload
     db.commit()
@@ -324,24 +420,86 @@ def _emit_against_orba(
         doc.next_retry_at = datetime.utcnow() + timedelta(seconds=delay_seconds)
         db.commit()
         db.refresh(doc)
-        return False, None
+        return False, None, 503
     except OrbaValidationError as exc:
         doc.status = "rejected"
         doc.last_error = str(exc)[:950]
         doc.next_retry_at = None
         db.commit()
         db.refresh(doc)
-        return False, str(exc)
+        return False, str(exc), exc.status_code
 
     _apply_orba_response_to_doc(db, doc, response_data)
-    return True, None
+    return True, None, None
 
 
 # ─── Config & Profile Endpoints ───────────────────────────────────────────────
 
+def _apply_profile_to_db(
+    db: Session,
+    cfg: dict[str, Any],
+    profile: dict[str, Any],
+    *,
+    overwrite_mappings: bool = False,
+) -> None:
+    previous_country = cfg["country_code"]
+    tenant = profile.get("tenant") or {}
+    integration = profile.get("integration") or {}
+    country = str(tenant.get("country_code") or cfg["country_code"]).upper()
+    if country not in ("CR", "PE"):
+        country = cfg["country_code"]
+    currency = str(integration.get("currency_default") or ("PEN" if country == "PE" else "CRC")).upper()
+    cur_symbol = "S/" if currency == "PEN" else ("₡" if currency == "CRC" else "$")
+    es_prueba = bool(integration.get("es_prueba", True))
+
+    upsert_system_setting(db, "orba_country_code", country)
+    upsert_system_setting(db, "orba_es_prueba", "true" if es_prueba else "false")
+    upsert_system_setting(db, "orba_default_serie", str(integration.get("default_serie") or cfg["default_serie"]))
+    upsert_system_setting(db, "orba_currency", currency)
+    upsert_system_setting(db, "orba_emitter_json", json.dumps(profile, ensure_ascii=False))
+    upsert_system_setting(db, "currency_symbol", cur_symbol)
+    upsert_system_setting(db, "station_country", "Perú" if country == "PE" else "Costa Rica")
+    if tenant.get("name"):
+        upsert_system_setting(db, "station_name", str(tenant["name"]))
+    if tenant.get("identification"):
+        upsert_system_setting(db, "station_ruc", str(tenant["identification"]))
+    db.commit()
+
+    should_overwrite = overwrite_mappings or (previous_country != country)
+    seed_fuel_fiscal_mappings(db, country, overwrite=should_overwrite)
+
+
+@router.get("/integrations", response_model=dict)
+def list_billing_integrations(db: Session = Depends(get_db)) -> dict[str, Any]:
+    rows = db.query(BillingIntegration).order_by(BillingIntegration.tenant_id, BillingIntegration.environment).all()
+    return {"ok": True, "data": [{"id": r.id, "tenant_id": r.tenant_id, "name": r.name, "environment": r.environment,
+        "endpoint": r.endpoint, "api_mode": r.api_mode, "series": r.series, "test_mode": r.test_mode,
+        "country_code": r.country_code, "currency": r.currency, "enabled": r.enabled,
+        "has_secret_ref": bool(r.secret_ref), "secret_ref": r.secret_ref} for r in rows]}
+
+
+@router.put("/integrations", response_model=dict)
+def upsert_billing_integration(body: BillingIntegrationInput, db: Session = Depends(get_db)) -> dict[str, Any]:
+    env = body.environment.strip().lower()
+    if env not in {"local", "sandbox", "production"} or body.api_mode not in {"legacy", "v2"}:
+        raise HTTPException(status_code=422, detail="Ambiente o tipo de API inválido")
+    row = db.query(BillingIntegration).filter_by(tenant_id=body.tenant_id, environment=env).first()
+    if row is None:
+        row = BillingIntegration(tenant_id=body.tenant_id, environment=env)
+        db.add(row)
+    for field in ("name", "endpoint", "api_mode", "series", "test_mode", "country_code", "currency", "enabled"):
+        setattr(row, field, getattr(body, field))
+    if body.secret_ref:
+        row.secret_ref = body.secret_ref.strip()
+    db.commit()
+    return {"ok": True, "data": {"tenant_id": row.tenant_id, "environment": row.environment, "endpoint": row.endpoint,
+        "api_mode": row.api_mode, "series": row.series, "test_mode": row.test_mode,
+        "has_secret_ref": bool(row.secret_ref), "secret_ref": row.secret_ref}}
+
+
 @router.get("/config", response_model=dict)
-def get_billing_config(db: Session = Depends(get_db)) -> dict[str, Any]:
-    cfg = get_orba_settings(db)
+def get_billing_config(tenant_id: str = Query(default="default"), environment: str = Query(default="sandbox"), db: Session = Depends(get_db)) -> dict[str, Any]:
+    cfg = get_orba_settings(db, tenant_id, environment)
     mappings = get_fuel_mapping_dict(db, cfg["country_code"])
     return {
         "ok": True,
@@ -350,7 +508,9 @@ def get_billing_config(db: Session = Depends(get_db)) -> dict[str, Any]:
             "base_url": cfg["base_url"],
             "api_key_masked": mask_api_key(cfg["api_key"]),
             "has_api_key": bool(cfg["api_key"]),
+            "api_mode": "v2" if is_v2_api_key(cfg["api_key"]) else "cnx",
             "country_code": cfg["country_code"],
+            "country_available": cfg["country_available"],
             "es_prueba": cfg["es_prueba"],
             "default_serie": cfg["default_serie"],
             "currency": cfg["currency"],
@@ -410,43 +570,36 @@ def update_billing_config(body: BillingConfigUpdate, db: Session = Depends(get_d
                 row.tax_treatment = item.tax_treatment.strip()
         db.commit()
 
-    return get_billing_config(db)
+    sync_warning: str | None = None
+    if body.sync_profile:
+        cfg = get_orba_settings(db)
+        if cfg.get("api_key") and cfg.get("base_url"):
+            try:
+                with OrbaClient(base_url=cfg["base_url"], api_key=cfg["api_key"]) as client:
+                    profile = client.get_profile()
+                _apply_profile_to_db(db, cfg, profile, overwrite_mappings=False)
+            except OrbaError as exc:
+                sync_warning = str(exc)
+
+    resp = get_billing_config(body.tenant_id, body.environment, db)
+    if sync_warning:
+        resp["sync_warning"] = sync_warning
+    return resp
 
 
 @router.post("/sync-profile", response_model=dict)
 def sync_orba_profile(overwrite_mappings: bool = Query(default=False), db: Session = Depends(get_db)) -> dict[str, Any]:
     cfg = get_orba_settings(db)
-    previous_country = cfg["country_code"]
+    _ensure_country_available(cfg)
     try:
         with _build_orba_client(cfg) as client:
             profile = client.get_profile()
     except OrbaError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
 
-    tenant = profile.get("tenant") or {}
-    integration = profile.get("integration") or {}
-    country = str(tenant.get("country_code") or cfg["country_code"]).upper()
-    currency = str(integration.get("currency_default") or ("PEN" if country == "PE" else "CRC")).upper()
-    cur_symbol = "S/" if currency == "PEN" else ("₡" if currency == "CRC" else "$")
-    es_prueba = bool(integration.get("es_prueba", True))
+    _apply_profile_to_db(db, cfg, profile, overwrite_mappings=overwrite_mappings)
 
-    upsert_system_setting(db, "orba_country_code", country)
-    upsert_system_setting(db, "orba_es_prueba", "true" if es_prueba else "false")
-    upsert_system_setting(db, "orba_default_serie", str(integration.get("default_serie") or cfg["default_serie"]))
-    upsert_system_setting(db, "orba_currency", currency)
-    upsert_system_setting(db, "orba_emitter_json", json.dumps(profile, ensure_ascii=False))
-    upsert_system_setting(db, "currency_symbol", cur_symbol)
-    upsert_system_setting(db, "station_country", "Perú" if country == "PE" else "Costa Rica")
-    if tenant.get("name"):
-        upsert_system_setting(db, "station_name", str(tenant["name"]))
-    if tenant.get("identification"):
-        upsert_system_setting(db, "station_ruc", str(tenant["identification"]))
-    db.commit()
-
-    should_overwrite = overwrite_mappings or (previous_country != country)
-    seed_fuel_fiscal_mappings(db, country, overwrite=should_overwrite)
-
-    config_resp = get_billing_config(db)
+    config_resp = get_billing_config("default", "sandbox", db)
     config_resp["profile"] = profile
     return config_resp
 
@@ -457,6 +610,7 @@ def lookup_billing_customer(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     cfg = get_orba_settings(db)
+    _ensure_country_available(cfg)
     try:
         with _build_orba_client(cfg) as client:
             result = client.lookup_customer(identification.strip())
@@ -471,7 +625,8 @@ def lookup_billing_customer(
 
 @router.post("/emit", response_model=dict)
 def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
-    cfg = get_orba_settings(db)
+    cfg = get_orba_settings(db, req.tenant_id, req.environment)
+    _ensure_country_available(cfg)
     if not cfg["enabled"] or not cfg["api_key"]:
         raise HTTPException(
             status_code=400,
@@ -482,16 +637,8 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
     if doc_type not in ("01", "03"):
         raise HTTPException(status_code=400, detail="document_type debe ser '01' (Factura) o '03' (Tiquete/Boleta).")
 
-    effective_country = (
-        req.country_code.strip().upper()
-        if req.country_code and req.country_code.strip().upper() in ("CR", "PE")
-        else cfg["country_code"]
-    )
-    effective_currency = (
-        cfg["currency"]
-        if effective_country == cfg["country_code"]
-        else ("PEN" if effective_country == "PE" else "CRC")
-    )
+    effective_country = cfg["country_code"]
+    effective_currency = cfg["currency"]
     receiver = req.receiver.model_dump() if req.receiver else {}
     total_amount = sum(float(l.amount) for l in req.lines)
     _validate_local_fiscal_rules(effective_country, doc_type, total_amount, receiver)
@@ -508,23 +655,59 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
             "print_result": print_res,
         }
 
+    # No permitir una segunda factura para el mismo tiquete aunque el cliente
+    # haya cambiado accidentalmente la idempotency key o reabierto el modal.
+    requested_trx_ids = {str(l.trx_id) for l in req.lines if l.trx_id}
+    if requested_trx_ids:
+        for prior in db.query(FiscalDocument).filter(FiscalDocument.source_trx_ids.is_not(None)).all():
+            if prior.status in ("sent", "accepted", "accepted_with_observations", "contingency_retry", "voided"):
+                prior_ids = {str(value) for value in (prior.source_trx_ids or [])}
+                duplicate_ids = sorted(requested_trx_ids & prior_ids)
+                if duplicate_ids:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"El tiquete ya está asociado al comprobante fiscal {prior.consecutive or prior.id}.",
+                    )
+
     mappings = get_fuel_mapping_dict(db, effective_country)
     lines_dicts = [l.model_dump() for l in req.lines]
-    payload = build_orba_payload(
-        country_code=effective_country,
-        currency=effective_currency,
-        default_serie=cfg["default_serie"],
-        document_type=doc_type,
-        lines=lines_dicts,
-        mappings=mappings,
-        receiver=receiver,
-        condition_of_sale=req.condition_of_sale,
-        credit_days=req.credit_days,
-        payment_method=req.payment_method,
-        payment_label=req.payment_label or "",
-        vehicle_plate=req.vehicle_plate or "",
-        idempotency_key=idem_key,
-    )
+    use_v2 = is_v2_api_key(cfg["api_key"])
+    if use_v2:
+        payload = build_orba_v2_payload(
+            country_code=effective_country,
+            currency=effective_currency,
+            document_type=doc_type,
+            lines=lines_dicts,
+            mappings=mappings,
+            receiver=receiver,
+            condition_of_sale=req.condition_of_sale,
+            credit_days=req.credit_days,
+            payment_method=req.payment_method,
+            payment_label=req.payment_label or "",
+            vehicle_plate=req.vehicle_plate or "",
+            idempotency_key=idem_key,
+            emitter_profile=cfg.get("emitter_profile"),
+        )
+        doc_receiver_json = payload["receiver"]
+        doc_lines_json = payload["items"]
+    else:
+        payload = build_orba_payload(
+            country_code=effective_country,
+            currency=effective_currency,
+            default_serie=cfg["default_serie"],
+            document_type=doc_type,
+            lines=lines_dicts,
+            mappings=mappings,
+            receiver=receiver,
+            condition_of_sale=req.condition_of_sale,
+            credit_days=req.credit_days,
+            payment_method=req.payment_method,
+            payment_label=req.payment_label or "",
+            vehicle_plate=req.vehicle_plate or "",
+            idempotency_key=idem_key,
+        )
+        doc_receiver_json = payload["cliente"]
+        doc_lines_json = payload["detalle"]
 
     pump_labels = sorted({l.pump_name or (f"Cara {l.pump_id}" if l.pump_id else "") for l in req.lines if (l.pump_name or l.pump_id)})
     emitter_snapshot = (cfg.get("emitter_profile") or {}).get("tenant") or {}
@@ -546,9 +729,9 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
             vehicle_plate=(req.vehicle_plate or "").strip().upper(),
             cashier_name=req.cashier_name or "",
             pump_label=", ".join(pump_labels),
-            receiver_json=payload["cliente"],
+            receiver_json=doc_receiver_json,
             emitter_json=emitter_snapshot,
-            lines_json=payload["detalle"],
+            lines_json=doc_lines_json,
             totals_json=_default_local_totals(lines_dicts, effective_country, effective_currency),
             status="pending_emit",
         )
@@ -557,7 +740,7 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
         db.refresh(doc)
     else:
         doc = existing
-        doc.receiver_json = payload["cliente"]
+        doc.receiver_json = doc_receiver_json
         doc.vehicle_plate = (req.vehicle_plate or "").strip().upper()
         doc.condition_of_sale = req.condition_of_sale
         doc.credit_days = req.credit_days
@@ -565,9 +748,16 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
         doc.payment_label = req.payment_label or ""
         db.commit()
 
-    ok, validation_err = _emit_against_orba(db, doc, cfg, payload=payload)
+    ok, validation_err, upstream_status = _emit_against_orba(db, doc, cfg, payload=payload)
     if validation_err is not None:
-        raise HTTPException(status_code=422, detail=validation_err)
+        status_code = 502 if upstream_status in (401, 403) else 422
+        detail = (
+            f"FacturacionOrba rechazó las credenciales configuradas (HTTP {upstream_status}). "
+            "Revise la API key en Ajustes."
+            if status_code == 502
+            else validation_err
+        )
+        raise HTTPException(status_code=status_code, detail=detail)
 
     print_res = _try_print_doc(doc, db, req.print_station_id) if req.print_receipt else None
     return {
@@ -630,24 +820,47 @@ def retry_fiscal_document(
     payload = dict(doc.request_payload or {})
     if req.receiver is not None:
         r = req.receiver.model_dump()
-        payload["cliente"] = {
-            "tipoDoc": r.get("identification_type") or (payload.get("cliente") or {}).get("tipoDoc", ""),
-            "numDoc": r.get("identification") or (payload.get("cliente") or {}).get("numDoc", ""),
-            "rznSocial": r.get("name") or (payload.get("cliente") or {}).get("rznSocial", ""),
-            "email": r.get("email") if r.get("email") is not None else (payload.get("cliente") or {}).get("email", ""),
-            "telefono": r.get("phone") or "",
-            "direccion": r.get("address") or "",
-            "actividadEconomica": r.get("activity_code") or "",
-        }
-        doc.receiver_json = payload["cliente"]
-        # Al cambiar receptor tras un rechazo, generar nueva clave de idempotencia
-        if doc.status == "rejected":
-            doc.idempotency_key = f"{doc.idempotency_key[:110]}-r{doc.attempts + 1}"
-            payload["externalReference"] = doc.idempotency_key
+        if "receiver" in payload:
+            prev_rec = payload.get("receiver") or {}
+            payload["receiver"] = {
+                "identification_type": r.get("identification_type") or prev_rec.get("identification_type", ""),
+                "identification": r.get("identification") or prev_rec.get("identification", ""),
+                "name": r.get("name") or prev_rec.get("name", ""),
+                "email": r.get("email") if r.get("email") is not None else prev_rec.get("email", ""),
+                "phone": r.get("phone") or prev_rec.get("phone", ""),
+                "address": r.get("address") or prev_rec.get("address", ""),
+                "economic_activity_code": r.get("activity_code") or prev_rec.get("economic_activity_code", ""),
+            }
+            doc.receiver_json = payload["receiver"]
+            if doc.status == "rejected":
+                doc.idempotency_key = f"{doc.idempotency_key[:110]}-r{doc.attempts + 1}"
+                payload["external_reference"] = doc.idempotency_key
+        else:
+            payload["cliente"] = {
+                "tipoDoc": r.get("identification_type") or (payload.get("cliente") or {}).get("tipoDoc", ""),
+                "numDoc": r.get("identification") or (payload.get("cliente") or {}).get("numDoc", ""),
+                "rznSocial": r.get("name") or (payload.get("cliente") or {}).get("rznSocial", ""),
+                "email": r.get("email") if r.get("email") is not None else (payload.get("cliente") or {}).get("email", ""),
+                "telefono": r.get("phone") or "",
+                "direccion": r.get("address") or "",
+                "actividadEconomica": r.get("activity_code") or "",
+            }
+            doc.receiver_json = payload["cliente"]
+            # Al cambiar receptor tras un rechazo, generar nueva clave de idempotencia
+            if doc.status == "rejected":
+                doc.idempotency_key = f"{doc.idempotency_key[:110]}-r{doc.attempts + 1}"
+                payload["externalReference"] = doc.idempotency_key
     if req.vehicle_plate is not None:
         plate = req.vehicle_plate.strip().upper()
         doc.vehicle_plate = plate
-        if doc.country_code == "PE":
+        if "receiver" in payload:
+            fd = dict(payload.get("fiscal_data") or {})
+            if plate:
+                fd["notes"] = f"Placa: {plate}"
+            else:
+                fd.pop("notes", None)
+            payload["fiscal_data"] = fd
+        elif doc.country_code == "PE":
             for item in payload.get("detalle") or []:
                 if plate:
                     item["atributos"] = [{"code": "7000", "value": plate}]
@@ -655,9 +868,16 @@ def retry_fiscal_document(
                     item.pop("atributos", None)
     db.commit()
 
-    ok, validation_err = _emit_against_orba(db, doc, cfg, payload=payload)
+    ok, validation_err, upstream_status = _emit_against_orba(db, doc, cfg, payload=payload)
     if validation_err is not None:
-        raise HTTPException(status_code=422, detail=validation_err)
+        status_code = 502 if upstream_status in (401, 403) else 422
+        detail = (
+            f"FacturacionOrba rechazó las credenciales configuradas (HTTP {upstream_status}). "
+            "Revise la API key en Ajustes."
+            if status_code == 502
+            else validation_err
+        )
+        raise HTTPException(status_code=status_code, detail=detail)
 
     print_res = _try_print_doc(doc, db, req.print_station_id) if req.print_receipt else None
     return {
@@ -695,15 +915,29 @@ def emit_credit_note(
 
     orig_payload = original.request_payload or {}
     nc_payload = dict(orig_payload)
-    nc_payload.update({
-        "tipoDoc": "07",
-        "tipDocAfectado": original.document_type,
-        "numDocAfectado": ref_num,
-        "codMotivo": req.cod_motivo,
-        "desMotivo": req.des_motivo,
-        "externalReference": nc_idem_key,
-    })
-    nc_payload.pop("correlativo", None)
+    if is_v2_api_key(cfg["api_key"]):
+        nc_payload.update({
+            "document_type": "NC",
+            "external_reference": nc_idem_key,
+            "references": [
+                {
+                    "document_type": original.document_type,
+                    "number": ref_num,
+                    "code": req.cod_motivo,
+                    "reason": req.des_motivo,
+                }
+            ],
+        })
+    else:
+        nc_payload.update({
+            "tipoDoc": "07",
+            "tipDocAfectado": original.document_type,
+            "numDocAfectado": ref_num,
+            "codMotivo": req.cod_motivo,
+            "desMotivo": req.des_motivo,
+            "externalReference": nc_idem_key,
+        })
+        nc_payload.pop("correlativo", None)
 
     nc_doc = existing_nc or FiscalDocument(
         idempotency_key=nc_idem_key,
@@ -732,9 +966,16 @@ def emit_credit_note(
         db.commit()
         db.refresh(nc_doc)
 
-    ok, validation_err = _emit_against_orba(db, nc_doc, cfg, payload=nc_payload)
+    ok, validation_err, upstream_status = _emit_against_orba(db, nc_doc, cfg, payload=nc_payload)
     if validation_err is not None:
-        raise HTTPException(status_code=422, detail=validation_err)
+        status_code = 502 if upstream_status in (401, 403) else 422
+        detail = (
+            f"FacturacionOrba rechazó las credenciales configuradas (HTTP {upstream_status}). "
+            "Revise la API key en Ajustes."
+            if status_code == 502
+            else validation_err
+        )
+        raise HTTPException(status_code=status_code, detail=detail)
 
     if ok and req.cod_motivo == "01":
         original.status = "voided"

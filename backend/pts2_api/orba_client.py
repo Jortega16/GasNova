@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
@@ -11,12 +12,15 @@ from typing import Any
 import httpx
 from sqlalchemy.orm import Session
 
-from .models import FuelFiscalMapping, SystemSetting
+from .models import BillingIntegration, FuelFiscalMapping, SystemSetting
 
 logger = logging.getLogger("pts2_api.orba_client")
 
-DEFAULT_ORBA_SANDBOX_URL = "https://facturasbx.solucionesorba.com"
-DEFAULT_ORBA_PROD_URL = "https://platform.facturacionorba.com"
+DEFAULT_ORBA_SANDBOX_URL = "https://apifacturasbx.solucionesorba.com"
+DEFAULT_ORBA_PROD_URL = "https://api.facturacionorba.com"
+# Perú queda explícitamente fuera de producción hasta disponer de credenciales,
+# contrato de endpoints/XML y pruebas de aceptación de Orba.
+ORBA_AVAILABLE_COUNTRIES = ("CR",)
 
 ORBA_SETTING_KEYS = {
     "orba_enabled": "false",
@@ -181,17 +185,40 @@ def _to_bool(value: Any, default: bool = False) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "si", "s"}
 
 
+def is_v2_api_key(api_key: str) -> bool:
+    """True when the key targets Orba Public API v2 (orba_test_ / orba_live_)."""
+    return (api_key or "").strip().startswith(("orba_live_", "orba_test_"))
+
+
 def mask_api_key(key: str) -> str:
     k = (key or "").strip()
     if not k:
         return ""
     if len(k) <= 10:
         return "••••"
-    prefix = k[:9] if k.startswith("orba_tpv_") else k[:4]
+    if k.startswith(("orba_test_", "orba_live_")):
+        prefix = k[:10]
+    elif k.startswith("orba_tpv_"):
+        prefix = k[:9]
+    else:
+        prefix = k[:4]
     return f"{prefix}••••{k[-4:]}"
 
 
-def get_orba_settings(db: Session) -> dict[str, Any]:
+def get_orba_settings(db: Session, tenant_id: str = "default", environment: str | None = None) -> dict[str, Any]:
+    """Resolve tenant/environment integration, retaining legacy CR fallback."""
+    env = (environment or "sandbox").strip().lower()
+    integration = (db.query(BillingIntegration).filter(
+        BillingIntegration.tenant_id == (tenant_id or "default"),
+        BillingIntegration.environment == env, BillingIntegration.enabled.is_(True)).first())
+    if integration:
+        return {"enabled": True, "base_url": integration.endpoint.rstrip("/"),
+                "api_key": os.getenv(integration.secret_ref or "", ""), "country_code": integration.country_code,
+                "es_prueba": bool(integration.test_mode), "default_serie": integration.series,
+                "currency": integration.currency, "auto_emit": True, "auto_print": True,
+                "country_available": integration.country_code in ORBA_AVAILABLE_COUNTRIES,
+                "emitter_profile": None, "tenant_id": integration.tenant_id,
+                "environment": integration.environment, "api_mode": integration.api_mode}
     rows = db.query(SystemSetting).filter(SystemSetting.key.in_(list(ORBA_SETTING_KEYS.keys()))).all()
     raw = {**ORBA_SETTING_KEYS, **{r.key: r.value for r in rows if r.value is not None}}
     emitter = None
@@ -213,6 +240,7 @@ def get_orba_settings(db: Session) -> dict[str, Any]:
         "currency": (raw.get("orba_currency") or ("PEN" if country == "PE" else "CRC")).strip().upper(),
         "auto_emit": _to_bool(raw.get("orba_auto_emit"), True),
         "auto_print": _to_bool(raw.get("orba_auto_print"), True),
+        "country_available": country in ORBA_AVAILABLE_COUNTRIES,
         "emitter_profile": emitter,
     }
 
@@ -274,7 +302,7 @@ def _extract_error_message(response: httpx.Response) -> str:
 
 
 class OrbaClient:
-    """Cliente HTTP síncrono con keep-alive hacia FacturacionOrba /cnx/*."""
+    """Cliente HTTP síncrono con keep-alive hacia FacturacionOrba (Public API v2 o /cnx/*)."""
 
     def __init__(
         self,
@@ -287,6 +315,7 @@ class OrbaClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key.strip()
+        self.api_mode = "v2" if is_v2_api_key(self.api_key) else "cnx"
         self.emit_timeout = emit_timeout
         self.query_timeout = query_timeout
         self._client = httpx.Client(
@@ -350,22 +379,93 @@ class OrbaClient:
         return data
 
     def get_profile(self) -> dict[str, Any]:
+        if self.api_mode == "v2":
+            health = self._request("GET", "/api/v2/integration/health/", timeout=self.query_timeout)
+            if isinstance(health, dict) and isinstance(health.get("data"), dict):
+                health = health["data"]
+            pos: dict[str, Any] | None = None
+            try:
+                pos_body = self._request("GET", "/api/v2/points-of-sale/", timeout=self.query_timeout)
+                pos = pos_body.get("data") if isinstance(pos_body, dict) and isinstance(pos_body.get("data"), dict) else pos_body
+            except OrbaError:
+                pos = None
+
+            country = str((health or {}).get("country_code") or "CR").upper()
+            if country not in ("CR", "PE"):
+                country = "CR"
+            env = str(
+                (health or {}).get("environment")
+                or ("LIVE" if self.api_key.startswith("orba_live_") else "TEST")
+            ).upper()
+            es_prueba = env != "LIVE"
+            emitter = (health or {}).get("emitter") or {}
+
+            branch_id = (pos or {}).get("branch_id") if isinstance(pos, dict) else None
+            if branch_id is None:
+                branch_id = (health or {}).get("branch_id")
+            terminal_id = (pos or {}).get("terminal_id") if isinstance(pos, dict) else None
+            branch_info: dict[str, Any] = {"id": branch_id, "code": "", "name": ""}
+            terminal_info: dict[str, Any] = {"id": terminal_id, "code": "", "name": ""}
+            if isinstance(pos, dict):
+                for b in pos.get("branches") or []:
+                    if b.get("id") == branch_id:
+                        branch_info = {
+                            "id": b.get("id"),
+                            "code": b.get("code") or "",
+                            "name": b.get("name") or "",
+                        }
+                        for t in b.get("terminals") or []:
+                            if t.get("id") == terminal_id:
+                                terminal_info = {
+                                    "id": t.get("id"),
+                                    "code": t.get("code") or "",
+                                    "name": t.get("name") or "",
+                                }
+                                break
+                        break
+
+            return {
+                "api_mode": "v2",
+                "tenant": {
+                    "id": (health or {}).get("tenant_id"),
+                    "name": emitter.get("name") or emitter.get("short_name") or "",
+                    "trade_name": emitter.get("short_name") or "",
+                    "identification": emitter.get("identification") or "",
+                    "identification_label": "R.U.C." if country == "PE" else "Cédula",
+                    "country_code": country,
+                },
+                "branch": branch_info,
+                "terminal": terminal_info,
+                "integration": {
+                    "environment": env,
+                    "es_prueba": es_prueba,
+                    "currency_default": "PEN" if country == "PE" else "CRC",
+                    "default_serie": "BM01" if country == "PE" else "W01",
+                },
+                "points_of_sale": pos,
+            }
+
         body = self._request("GET", "/cnx/profile", timeout=self.query_timeout)
-        return body.get("data") or body
+        data = body.get("data") or body
+        if isinstance(data, dict) and "api_mode" not in data:
+            data = {**data, "api_mode": "cnx"}
+        return data
 
     def lookup_customer(self, identification: str) -> dict[str, Any]:
+        path = "/api/v2/customers/lookup/" if self.api_mode == "v2" else "/cnx/customers/lookup"
         body = self._request(
             "GET",
-            "/cnx/customers/lookup",
+            path,
             params={"identification": identification},
             timeout=self.query_timeout,
         )
         return body.get("data") or body
 
     def emit_document(self, payload: dict[str, Any], *, idempotency_key: str) -> dict[str, Any]:
+        path = "/api/v2/documents/emit/" if self.api_mode == "v2" else "/cnx/invoice/emitir"
         body = self._request(
             "POST",
-            "/cnx/invoice/emitir",
+            path,
             json_body=payload,
             headers={"Idempotency-Key": idempotency_key},
             timeout=self.emit_timeout,
@@ -373,6 +473,22 @@ class OrbaClient:
         return body.get("data") or body
 
     def get_document_status(self, orba_document_id: int) -> dict[str, Any]:
+        if self.api_mode == "v2":
+            body = self._request(
+                "GET",
+                f"/api/v2/documents/{orba_document_id}/",
+                timeout=self.query_timeout,
+            )
+            data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else body
+            fiscal_resp = data.get("fiscal_response") if isinstance(data, dict) else {}
+            return {
+                "document_id": data.get("id") or orba_document_id,
+                "status": data.get("status") or "",
+                "consecutive": data.get("consecutive") or "",
+                "clave": data.get("fiscal_key") or "",
+                "last_error": (fiscal_resp or {}).get("last_error") or "",
+            }
+
         body = self._request(
             "GET",
             f"/cnx/invoice/{orba_document_id}/status",
@@ -522,4 +638,142 @@ def build_orba_payload(
         payload["externalReference"] = idempotency_key
     if reference:
         payload.update(reference)
+    return payload
+
+
+_V2_DOC_TYPE_MAP = {
+    "01": "FE",
+    "FE": "FE",
+    "03": "TE",
+    "TE": "TE",
+    "07": "NC",
+    "NC": "NC",
+    "08": "ND",
+    "ND": "ND",
+}
+
+
+def build_orba_v2_payload(
+    *,
+    country_code: str,
+    currency: str,
+    document_type: str,
+    lines: list[dict[str, Any]],
+    mappings: dict[str, FuelFiscalMapping],
+    receiver: dict[str, Any] | None = None,
+    condition_of_sale: str = "01",
+    credit_days: int = 0,
+    payment_method: str = "01",
+    payment_label: str = "",
+    vehicle_plate: str = "",
+    idempotency_key: str = "",
+    emitter_profile: dict[str, Any] | None = None,
+    reference: list[dict[str, Any]] | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Arma el payload exacto para POST /api/v2/documents/emit/ (DocumentEmissionV2Serializer)."""
+    is_pe = country_code.upper() == "PE"
+    v2_doc_type = _V2_DOC_TYPE_MAP.get(str(document_type or "03").strip().upper(), "TE")
+
+    rec = receiver or {}
+    rec_id = str(rec.get("identification") or "").strip()
+    rec_type = str(rec.get("identification_type") or "").strip()
+    rec_name = str(rec.get("name") or "").strip()
+    rec_email = str(rec.get("email") or "").strip()
+    rec_phone = str(rec.get("phone") or "").strip()
+    rec_address = str(rec.get("address") or "").strip()
+    rec_activity = str(rec.get("activity_code") or "").strip()
+
+    if not is_pe and v2_doc_type == "TE" and (not rec_id or rec_id == "00000000"):
+        rec_payload = {
+            "identification_type": "",
+            "identification": "",
+            "name": rec_name or "Clientes Varios",
+            "email": rec_email,
+            "phone": rec_phone,
+            "economic_activity_code": "",
+            "address": rec_address,
+        }
+    else:
+        if rec_id and not rec_type:
+            if is_pe:
+                rec_type = "6" if len(rec_id) == 11 else "1"
+            else:
+                rec_type = "02" if len(rec_id) == 10 else ("01" if len(rec_id) == 9 else "03")
+        rec_payload = {
+            "identification_type": rec_type,
+            "identification": rec_id,
+            "name": rec_name or ("CLIENTES VARIOS" if is_pe else "Clientes Varios"),
+            "email": rec_email,
+            "phone": rec_phone,
+            "economic_activity_code": rec_activity,
+            "address": rec_address,
+        }
+
+    items: list[dict[str, Any]] = []
+    for idx, line in enumerate(lines, start=1):
+        fuel_type = str(line.get("fuel_type") or "Regular Unleaded")
+        mapping = mappings.get(fuel_type)
+        qty = Decimal(str(line.get("volume") or 0)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+        line_total = Decimal(str(line.get("amount") or 0)).quantize(_CENT, rounding=ROUND_HALF_UP)
+        if qty <= 0:
+            qty = Decimal("1.000")
+
+        desc = (mapping.display_name if mapping and mapping.display_name else None) or str(line.get("description") or fuel_type)
+        tax_rate = Decimal(str(mapping.tax_rate if mapping else (18.0 if is_pe else 0.0))).quantize(_CENT, rounding=ROUND_HALF_UP)
+        unit = (mapping.unit_measure if mapping and mapping.unit_measure else ("GLL" if is_pe else "L"))
+        prod_code = (mapping.product_code if mapping and mapping.product_code else fuel_type[:10])
+        cabys = (mapping.cabys_code if mapping and mapping.cabys_code else "")
+        tax_treatment = (mapping.tax_treatment if mapping and mapping.tax_treatment else "")
+
+        divisor = Decimal("1") + (tax_rate / Decimal("100"))
+        net_total = line_total / divisor
+        net_unit = (net_total / qty).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+        item_payload: dict[str, Any] = {
+            "line_number": idx,
+            "description": desc,
+            "quantity": float(qty),
+            "unit_measure": unit,
+            "unit_price": float(net_unit),
+            "tax_rate": float(tax_rate),
+            "discount_amount": 0.0,
+            "sku": prod_code,
+        }
+        if not is_pe:
+            if cabys:
+                item_payload["cabys_code"] = cabys
+            if tax_treatment:
+                item_payload["tax_treatment"] = tax_treatment
+        items.append(item_payload)
+
+    fiscal_data: dict[str, Any] = {}
+    if isinstance(emitter_profile, dict):
+        branch_id = (emitter_profile.get("branch") or {}).get("id")
+        terminal_id = (emitter_profile.get("terminal") or {}).get("id")
+        if branch_id is not None:
+            fiscal_data["branch_id"] = branch_id
+        if terminal_id is not None:
+            fiscal_data["terminal_id"] = terminal_id
+    plate = (vehicle_plate or "").strip().upper()
+    if plate:
+        fiscal_data["notes"] = f"Placa: {plate}"
+
+    refs: list[dict[str, Any]] = []
+    if isinstance(reference, list):
+        refs = reference
+    elif isinstance(reference, dict):
+        refs = [reference]
+
+    payload: dict[str, Any] = {
+        "external_reference": idempotency_key,
+        "document_type": v2_doc_type,
+        "currency": currency or ("PEN" if is_pe else "CRC"),
+        "condition_of_sale": condition_of_sale or "01",
+        "payment_methods": [_infer_payment_code(payment_method, payment_label)],
+        "credit_term_days": int(credit_days or 0),
+        "receiver": rec_payload,
+        "items": items,
+        "references": refs,
+        "fiscal_data": fiscal_data,
+    }
     return payload
