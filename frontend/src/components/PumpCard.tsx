@@ -14,6 +14,7 @@ interface PumpCardProps {
   onEmergencyStop: (pumpId: number) => void;
   onResetPump: (pumpId: number) => void;
   activeFuelPrice: number;
+  currencySymbol?: string;
 }
 
 const fuelTypeTranslations: { [key: string]: string } = {
@@ -24,7 +25,7 @@ const fuelTypeTranslations: { [key: string]: string } = {
   'LPG': 'LPG'
 };
 
-export default function PumpCard({ pump, onPreAuthorize, onEmergencyStop, onResetPump, activeFuelPrice }: PumpCardProps) {
+export default function PumpCard({ pump, onPreAuthorize, onEmergencyStop, onResetPump, activeFuelPrice, currencySymbol = '$' }: PumpCardProps) {
   
   // Status config
   const getStatusConfig = () => {
@@ -117,7 +118,7 @@ export default function PumpCard({ pump, onPreAuthorize, onEmergencyStop, onRese
             {config.icon}
             {pump.status === 'Prepaid' && (
               <span className="text-white font-mono font-bold mt-1 text-sm">
-                Prepago: ${pump.limitAmount?.toFixed(2)}
+                Prepago: {currencySymbol}{pump.limitAmount?.toFixed(2)}
               </span>
             )}
             {pump.status === 'Blocked' && (
@@ -137,7 +138,7 @@ export default function PumpCard({ pump, onPreAuthorize, onEmergencyStop, onRese
             <div className="flex justify-between items-baseline">
               <span className="text-xs text-[#87a0cd] font-sans">Monto:</span>
               <span className="text-xl font-bold font-mono tracking-normal text-[#aec7f7]" id={`pump-${pump.id}-amount`}>
-                ${pump.currentAmount.toFixed(2)}
+                {currencySymbol}{pump.currentAmount.toFixed(2)}
               </span>
             </div>
             

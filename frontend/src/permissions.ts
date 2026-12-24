@@ -5,6 +5,14 @@ export type Permission =
   | 'pump.preauth'
   | 'pump.block'
   | 'pump.emergency_stop'
+  | 'pump.emergency_stop_all'
+  | 'pump.counters.view'
+  | 'sales.view_pending'
+  | 'sales.collect'
+  | 'sales.issue_ticket'
+  | 'sales.issue_invoice'
+  | 'sales.view_history'
+  | 'sales.reprint'
   | 'shift.close'
   | 'shift.report'
   | 'prices.view'
@@ -28,6 +36,14 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
   'pump.preauth':         'Pre-autorizar despacho',
   'pump.block':           'Bloquear/desbloquear cara',
   'pump.emergency_stop':  'Parada de emergencia',
+  'pump.emergency_stop_all': 'Parada de emergencia general',
+  'pump.counters.view': 'Ver contadores de surtidores',
+  'sales.view_pending': 'Ver ventas pendientes',
+  'sales.collect': 'Cobrar ventas',
+  'sales.issue_ticket': 'Emitir tiquetes o boletas',
+  'sales.issue_invoice': 'Emitir facturas',
+  'sales.view_history': 'Ver historial de ventas',
+  'sales.reprint': 'Reimprimir comprobantes',
   'shift.close':          'Cerrar turno',
   'shift.report':         'Ver reporte de turno',
   'prices.view':          'Ver precios de combustible',
@@ -50,7 +66,11 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
 export const PERMISSION_GROUPS: { label: string; perms: Permission[] }[] = [
   {
     label: 'Dispensadores',
-    perms: ['dashboard.view', 'pump.preauth', 'pump.block', 'pump.emergency_stop'],
+    perms: ['dashboard.view', 'pump.preauth', 'pump.block', 'pump.emergency_stop', 'pump.emergency_stop_all', 'pump.counters.view'],
+  },
+  {
+    label: 'Ventas y cobro',
+    perms: ['sales.view_pending', 'sales.collect', 'sales.issue_ticket', 'sales.issue_invoice', 'sales.view_history', 'sales.reprint'],
   },
   {
     label: 'Turno',
@@ -78,7 +98,8 @@ export const PERMISSION_GROUPS: { label: string; perms: Permission[] }[] = [
 const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
   Admin: new Set<Permission>([
     'dashboard.view',
-    'pump.preauth', 'pump.block', 'pump.emergency_stop',
+    'pump.preauth', 'pump.block', 'pump.emergency_stop', 'pump.emergency_stop_all', 'pump.counters.view',
+    'sales.view_pending', 'sales.collect', 'sales.issue_ticket', 'sales.issue_invoice', 'sales.view_history', 'sales.reprint',
     'shift.close', 'shift.report',
     'prices.view', 'prices.edit', 'prices.sync_pts2', 'prices.schedule',
     'inventory.view', 'inventory.refill', 'inventory.add_tank',
@@ -90,7 +111,8 @@ const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
 
   Manager: new Set<Permission>([
     'dashboard.view',
-    'pump.preauth', 'pump.block', 'pump.emergency_stop',
+    'pump.preauth', 'pump.block', 'pump.emergency_stop', 'pump.emergency_stop_all', 'pump.counters.view',
+    'sales.view_pending', 'sales.collect', 'sales.issue_ticket', 'sales.issue_invoice', 'sales.view_history', 'sales.reprint',
     'shift.close', 'shift.report',
     'prices.view', 'prices.edit', 'prices.sync_pts2', 'prices.schedule',
     'inventory.view', 'inventory.refill',
@@ -102,7 +124,8 @@ const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
 
   Supervisor: new Set<Permission>([
     'dashboard.view',
-    'pump.preauth', 'pump.block', 'pump.emergency_stop',
+    'pump.preauth', 'pump.block', 'pump.emergency_stop', 'pump.emergency_stop_all', 'pump.counters.view',
+    'sales.view_pending', 'sales.collect', 'sales.issue_ticket', 'sales.issue_invoice', 'sales.view_history', 'sales.reprint',
     'shift.close', 'shift.report',
     'prices.view',
     'inventory.view',
@@ -113,7 +136,7 @@ const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
   Operator: new Set<Permission>([
     'dashboard.view',
     'pump.preauth', 'pump.emergency_stop',
-    'simulator.access',
+    'sales.view_pending', 'sales.collect', 'sales.issue_ticket', 'sales.issue_invoice', 'sales.view_history', 'sales.reprint',
   ]),
 };
 

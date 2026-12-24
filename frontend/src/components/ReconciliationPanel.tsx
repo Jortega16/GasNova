@@ -16,6 +16,8 @@ import {
 import { apiFetch } from '../api/client';
 import { MAX_DISPENSER_COUNT } from '../config';
 
+export const RECONCILIATION_CONFIG_UPDATED_EVENT = 'gasnova-reconciliation-config-updated';
+
 type ReconciliationMode = 'automatic' | 'manual';
 type ReconciliationConfig = {
   mode: ReconciliationMode;
@@ -92,6 +94,7 @@ export default function ReconciliationPanel() {
     if (!res.ok || !res.data) throw new Error(res.error || 'No se pudo guardar el modo de conciliación');
     setRecConfig(res.data);
     setMode(res.data.mode);
+    window.dispatchEvent(new CustomEvent(RECONCILIATION_CONFIG_UPDATED_EVENT, { detail: res.data }));
     setMessage(
       res.data.mode === 'automatic'
         ? `Conciliación automática activada (cada ${res.data.interval_minutes} min, ventana ${res.data.lookback_hours} h).`

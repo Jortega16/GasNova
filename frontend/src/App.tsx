@@ -4,13 +4,13 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
-import Header from './components/Header';
+import Sidebar from './components/Sidebar';
 import Footer from './components/Footer';
 import { DispenserState, TankState, PriceConfig, ScheduledPrice, Transaction, ShiftAlert, ShiftDetails, FuelType, NozzleState, PaymentMethod, UserProfile, NozzleTransaction, PumpStatus } from './types';
 import { INITIAL_DISPENSERS, INITIAL_TANKS, INITIAL_PRICES, INITIAL_SCHEDULED_PRICES, INITIAL_SHIFTS, INITIAL_USERS } from './data';
 import { AlertOctagon, Fuel, Printer, Lock, Unlock, RefreshCw, Settings, Power, Gauge } from 'lucide-react';
 import LoginScreen from './components/LoginScreen';
-import { api, printReceiptWindow } from './api';
+import { api, printReceiptWindow, printFiscalReceiptWindow } from './api';
 import SimUniPumpPanel from './components/SimUniPumpPanel';
 import PosDashboardView from './components/PosDashboardView';
 import QuickSwitchModal from './components/QuickSwitchModal';
@@ -23,7 +23,8 @@ import NozzleTransactionsModal from './components/NozzleTransactionsModal';
 import FiscalCheckoutModal, { type CheckoutLineDraft } from './components/FiscalCheckoutModal';
 import FiscalDocumentsModal from './components/FiscalDocumentsModal';
 import { BILLING_CONFIG_UPDATED_EVENT } from './components/BillingSettingsSection';
-import type { BillingConfig } from './api/types';
+import { RECONCILIATION_CONFIG_UPDATED_EVENT } from './components/ReconciliationPanel';
+import type { BillingConfig, FiscalDocumentRecord } from './api/types';
 import { getPrintStationId } from './printStation';
 import { useSystemSettings } from './hooks/useSystemSettings';
 import { getAuthToken, getStoredAuthUser, setAuthSession, clearAuthSession, UNAUTHORIZED_EVENT } from './auth';
@@ -112,6 +113,7 @@ const normalizeBackendTransaction = (item: any): Transaction => {
     amount,
     fuelType,
     paymentType: item.paymentType || item.payment_type || 'Cash',
+    shiftId: item.shiftId || item.shift_id || undefined,
   };
 };
 
@@ -164,9 +166,14 @@ export default function App() {
 
   // Navigation Tabs
   const [activeTab, setActiveTab] = useState<string>('dashboard');
+  const [posSidebarOpen, setPosSidebarOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [reconciliationRequired, setReconciliationRequired] = useState(false);
   const [livePriceWarning, setLivePriceWarning] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPosSidebarOpen(false);
+  }, [activeTab]);
 
   // Authentication & Users State Database.
   // Sin sesión guardada, arranca en la pantalla de login (currentUser=null);
@@ -264,8 +271,12 @@ export default function App() {
 
   // Facturación electrónica (FacturacionOrba CR / PE)
   const [billingConfig, setBillingConfig] = useState<BillingConfig | null>(null);
+  const [lastFiscalDoc, setLastFiscalDoc] = useState<FiscalDocumentRecord | null>(null);
   const [fiscalCheckoutDraft, setFiscalCheckoutDraft] = useState<{
     lines: CheckoutLineDraft[];
+    initialDocType?: '01' | '03';
+    initialPaymentMethod?: string;
+    promotionLabel?: string;
     onDone?: () => void;
   } | null>(null);
   const [showFiscalDocuments, setShowFiscalDocuments] = useState<boolean>(false);
@@ -287,6 +298,61 @@ export default function App() {
   pricesRef.current = prices;
 
   const { can } = usePermissions(currentUser);
+  const isOperatorMode = currentUser?.role === 'Operator';
+
+  useEffect(() => {
+    if (!currentUser) return;
+    const tabPermissionMap: Record<string, Parameters<typeof can>[0]> = {
+      settings: 'settings.view',
+      pts2RawApi: 'simulator.access',
+      priceConfig: 'prices.view',
+      shiftReport: 'shift.report',
+      inventory: 'inventory.view',
+      transactions: 'reports.daily',
+      monthlySummary: 'reports.monthly',
+      cards: 'cards.manage',
+      users: 'users.view',
+    };
+    const required = tabPermissionMap[activeTab];
+    if (required && !can(required)) {
+      setActiveTab('dashboard');
+    }
+  }, [currentUser, activeTab, can]);
+
+  const handleQuickAuthorize = (dispenserId: number, fuelType: FuelType) => {
+    if (isShiftClosing) {
+      const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      setAlerts(prev => [{
+        id: `AL-SH-AUTH-ERR-${Math.random()}`,
+        dateTime: `Hoy ${timeStr}`,
+        pumpName: 'Pistas',
+        volume: '—',
+        amount: '—',
+        paymentType: 'System',
+        message: 'Bloqueo de Cierre: No se permiten nuevas autorizaciones durante el cierre de turno.',
+        isCustomNote: true,
+      }, ...prev]);
+      return;
+    }
+    const nozzleNumber = resolveNozzleForPump(dispenserId, fuelType);
+    authorizePtsNow(dispenserId, {
+      nozzle: nozzleNumber,
+      fuelType,
+      mode: 'full',
+      shiftId: shiftDetails.shiftId,
+    });
+  };
+
+  const handleReprintLastDoc = async () => {
+    if (!lastFiscalDoc) return;
+    const stationId = getPrintStationId();
+    const res = lastFiscalDoc.id > 0
+      ? await api.reprintFiscalDocument(lastFiscalDoc.id, stationId)
+      : await api.printFiscalReceipt(lastFiscalDoc as unknown as Record<string, unknown>, stationId);
+    if (!res.ok) {
+      printFiscalReceiptWindow(lastFiscalDoc);
+    }
+  };
 
   // Ref con el valor más reciente del toggle, para que el intervalo de polling
   // (definido una sola vez por [dispensers.length, isSimulating]) siempre lea
@@ -480,13 +546,13 @@ export default function App() {
         // el estado por su propio WebSocket). Esto queda apenas se envía.
         const modeLabel = auth.mode === 'full' ? 'Full (sin límite)'
           : auth.mode === 'free' ? 'Autoservicio'
-          : `Preset ${auth.limitType === 'Volume' ? auth.dose + ' Gal' : '$' + auth.dose}`;
+            : `Preset ${auth.limitType === 'Volume' ? auth.dose + ' Gal' : currencySymbol + auth.dose}`;
         setAlerts(prev => [{
           id: `AL-PROG-${Math.random()}`,
           dateTime: `Hoy ${timeStr}`,
           pumpName: `Cara ${pumpId}`,
           volume: '—',
-          amount: auth.dose ? `$${auth.dose}` : '—',
+          amount: auth.dose ? `${currencySymbol}${auth.dose}` : '—',
           paymentType: 'System',
           message: `📋 Venta programada enviada a Cara ${pumpId} (${auth.fuelType}, ${modeLabel}).`,
           isCustomNote: true,
@@ -594,6 +660,8 @@ export default function App() {
         return sd;
       }
 
+      setReconciliationRequired(false);
+
       if (sd.pendingInserted > 0 || sd.inserted > 0) {
         const pendingRes = await api.getPendingTransactions();
         if (pendingRes.ok && pendingRes.data) {
@@ -629,7 +697,7 @@ export default function App() {
         applyPendingFromDb(pRes.data as any[]);
       }
     });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [unitMeasure]);
 
   const reloadShiftTransactions = (shiftId: string) => {
@@ -689,7 +757,7 @@ export default function App() {
       if (reason === 'UploadPumpTransaction') {
         refreshPendingFromDb();
       }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []),
   );
 
@@ -768,399 +836,400 @@ export default function App() {
     if (!res.pumps) return;
 
     setDispensers(prev => prev.map(dispenser => {
-        const rawPump = res.pumps!.find(p => p.pump === dispenser.id);
-        if (!rawPump) return dispenser;
-        const pumpData = { ...rawPump,
-          volume: rawPump.volume == null ? null : litersToDisplay(rawPump.volume, unitMeasure),
-          last_volume: rawPump.last_volume == null ? null : litersToDisplay(rawPump.last_volume, unitMeasure),
-          price: rawPump.price == null ? null : rawPump.price * (unitMeasure === 'Galones' ? 3.785411784 : 1),
-        };
+      const rawPump = res.pumps!.find(p => p.pump === dispenser.id);
+      if (!rawPump) return dispenser;
+      const pumpData = {
+        ...rawPump,
+        volume: rawPump.volume == null ? null : litersToDisplay(rawPump.volume, unitMeasure),
+        last_volume: rawPump.last_volume == null ? null : litersToDisplay(rawPump.last_volume, unitMeasure),
+        price: rawPump.price == null ? null : rawPump.price * (unitMeasure === 'Galones' ? 3.785411784 : 1),
+      };
 
-        const liftedRaw = (pumpData as any).nozzle ?? (pumpData as any).Nozzle ?? (pumpData as any).NozzleUp;
-        const liftedNozzleNumber = liftedRaw === null || liftedRaw === undefined ? 0 : Number(liftedRaw) || 0;
-        const pts2Status = mapPts2Status(pumpData.status_type, liftedNozzleNumber);
+      const liftedRaw = (pumpData as any).nozzle ?? (pumpData as any).Nozzle ?? (pumpData as any).NozzleUp;
+      const liftedNozzleNumber = liftedRaw === null || liftedRaw === undefined ? 0 : Number(liftedRaw) || 0;
+      const pts2Status = mapPts2Status(pumpData.status_type, liftedNozzleNumber);
 
-        // ── Autorizar en PTS ──
-        // Prepago Amount/Volume/Full ya se envía al confirmar (authorizePtsNow).
-        // Aquí solo: reintento si falló el envío, o auto-authorize free al levantar.
-        if (
-          !dispenser.isBlocked &&
-          liftedNozzleNumber > 0 &&
-          (pts2Status === 'Ready' || pts2Status === 'Idle') &&
-          pumpConfigLoadedRef.current &&
-          hasPumpMapping(dispenser.id) &&
-          !ptsAuthInFlightRef.current.has(dispenser.id) &&
-          !ptsAuthScheduledRef.current.has(dispenser.id) &&
-          !isAuthCoolingDown(dispenser.id)
-        ) {
-          const liftedNozzle = findNozzleByPtsNumber(dispenser.nozzles, liftedNozzleNumber);
-          const pending = pendingPtsAuthRef.current.get(dispenser.id);
-          const pendingMatches =
-            pending &&
-            pending.nozzle === liftedNozzleNumber &&
-            liftedNozzle &&
-            (liftedNozzle.status === 'Idle' ||
-              liftedNozzle.status === 'Ready' ||
-              liftedNozzle.status === 'Prepaid' ||
-              liftedNozzle.status === 'Authorized');
+      // ── Autorizar en PTS ──
+      // Prepago Amount/Volume/Full ya se envía al confirmar (authorizePtsNow).
+      // Aquí solo: reintento si falló el envío, o auto-authorize free al levantar.
+      if (
+        !dispenser.isBlocked &&
+        liftedNozzleNumber > 0 &&
+        (pts2Status === 'Ready' || pts2Status === 'Idle') &&
+        pumpConfigLoadedRef.current &&
+        hasPumpMapping(dispenser.id) &&
+        !ptsAuthInFlightRef.current.has(dispenser.id) &&
+        !ptsAuthScheduledRef.current.has(dispenser.id) &&
+        !isAuthCoolingDown(dispenser.id)
+      ) {
+        const liftedNozzle = findNozzleByPtsNumber(dispenser.nozzles, liftedNozzleNumber);
+        const pending = pendingPtsAuthRef.current.get(dispenser.id);
+        const pendingMatches =
+          pending &&
+          pending.nozzle === liftedNozzleNumber &&
+          liftedNozzle &&
+          (liftedNozzle.status === 'Idle' ||
+            liftedNozzle.status === 'Ready' ||
+            liftedNozzle.status === 'Prepaid' ||
+            liftedNozzle.status === 'Authorized');
 
-          const autoFree =
-            autoAuthorizeEnabledRef.current &&
-            !pending &&
-            liftedNozzle &&
-            (liftedNozzle.status === 'Idle' || liftedNozzle.status === 'Ready');
+        const autoFree =
+          autoAuthorizeEnabledRef.current &&
+          !pending &&
+          liftedNozzle &&
+          (liftedNozzle.status === 'Idle' || liftedNozzle.status === 'Ready');
 
-          if (pendingMatches || autoFree) {
-            const auth: PendingPtsAuth = pendingMatches
-              ? pending!
-              : {
-                  nozzle: liftedNozzleNumber,
-                  fuelType: liftedNozzle!.fuelType,
-                  mode: 'free',
-                  shiftId: shiftDetails.shiftId,
-                };
-            const pumpIdToAuth = dispenser.id;
-            // Reservar ANTES de borrar pending — evita ventana donde autoFree dispara otra auth
-            ptsAuthScheduledRef.current.add(pumpIdToAuth);
-            pendingPtsAuthRef.current.delete(pumpIdToAuth);
-            setTimeout(() => {
-              ptsAuthScheduledRef.current.delete(pumpIdToAuth);
-              void sendPtsAuthorize(pumpIdToAuth, auth).then((result) => {
-                if (result === 'skipped' && pendingMatches) {
-                  // Nunca se intentó de verdad (cooldown, in-flight, mapeo
-                  // aún cargando) — no cuenta como intento fallido: se
-                  // reencola tal cual para el próximo tick, sin gastar
-                  // presupuesto del límite de reintentos de abajo.
-                  pendingPtsAuthRef.current.set(pumpIdToAuth, auth);
-                } else if (result === 'failed' && pendingMatches) {
-                  const attempts = (auth.attempts || 0) + 1;
-                  if (attempts >= PTS_AUTH_MAX_ATTEMPTS) {
-                    // No llegó al PTS-2 tras varios intentos (controlador
-                    // offline, red caída, etc.) — antes se reintentaba en
-                    // silencio para siempre: la manguera se quedaba mostrando
-                    // "Autorizada/Prepago" sin que nada llegara realmente al
-                    // surtidor y sin ningún aviso al operador.
-                    pendingPtsAuthRef.current.delete(pumpIdToAuth);
-                    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                    setAlerts(prevAlerts => [{
-                      id: `AL-AUTH-FAIL-${Math.random()}`,
-                      dateTime: `Hoy ${timeStr}`,
-                      pumpName: `Cara ${pumpIdToAuth}`,
-                      volume: '—',
-                      amount: '—',
-                      paymentType: 'System',
-                      message: `❌ No se pudo autorizar la Cara ${pumpIdToAuth} en el PTS-2 tras ${attempts} intentos — revise la conexión al controlador. La pre-autorización fue cancelada.`,
-                      isCustomNote: true,
-                    }, ...prevAlerts]);
-                    setDispensers(prevDispensers => prevDispensers.map(d => d.id === pumpIdToAuth ? {
-                      ...d,
-                      nozzles: d.nozzles.map(n => n.fuelType === auth.fuelType ? {
-                        ...n,
-                        status: 'Idle' as PumpStatus,
-                        limitAmount: undefined,
-                        isPostpaid: false,
-                        currentAmount: 0,
-                        currentVolume: 0,
-                        progressPercent: 0,
-                      } : n),
-                    } : d));
-                  } else {
-                    pendingPtsAuthRef.current.set(pumpIdToAuth, { ...auth, attempts });
-                  }
+        if (pendingMatches || autoFree) {
+          const auth: PendingPtsAuth = pendingMatches
+            ? pending!
+            : {
+              nozzle: liftedNozzleNumber,
+              fuelType: liftedNozzle!.fuelType,
+              mode: 'free',
+              shiftId: shiftDetails.shiftId,
+            };
+          const pumpIdToAuth = dispenser.id;
+          // Reservar ANTES de borrar pending — evita ventana donde autoFree dispara otra auth
+          ptsAuthScheduledRef.current.add(pumpIdToAuth);
+          pendingPtsAuthRef.current.delete(pumpIdToAuth);
+          setTimeout(() => {
+            ptsAuthScheduledRef.current.delete(pumpIdToAuth);
+            void sendPtsAuthorize(pumpIdToAuth, auth).then((result) => {
+              if (result === 'skipped' && pendingMatches) {
+                // Nunca se intentó de verdad (cooldown, in-flight, mapeo
+                // aún cargando) — no cuenta como intento fallido: se
+                // reencola tal cual para el próximo tick, sin gastar
+                // presupuesto del límite de reintentos de abajo.
+                pendingPtsAuthRef.current.set(pumpIdToAuth, auth);
+              } else if (result === 'failed' && pendingMatches) {
+                const attempts = (auth.attempts || 0) + 1;
+                if (attempts >= PTS_AUTH_MAX_ATTEMPTS) {
+                  // No llegó al PTS-2 tras varios intentos (controlador
+                  // offline, red caída, etc.) — antes se reintentaba en
+                  // silencio para siempre: la manguera se quedaba mostrando
+                  // "Autorizada/Prepago" sin que nada llegara realmente al
+                  // surtidor y sin ningún aviso al operador.
+                  pendingPtsAuthRef.current.delete(pumpIdToAuth);
+                  const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                  setAlerts(prevAlerts => [{
+                    id: `AL-AUTH-FAIL-${Math.random()}`,
+                    dateTime: `Hoy ${timeStr}`,
+                    pumpName: `Cara ${pumpIdToAuth}`,
+                    volume: '—',
+                    amount: '—',
+                    paymentType: 'System',
+                    message: `❌ No se pudo autorizar la Cara ${pumpIdToAuth} en el PTS-2 tras ${attempts} intentos — revise la conexión al controlador. La pre-autorización fue cancelada.`,
+                    isCustomNote: true,
+                  }, ...prevAlerts]);
+                  setDispensers(prevDispensers => prevDispensers.map(d => d.id === pumpIdToAuth ? {
+                    ...d,
+                    nozzles: d.nozzles.map(n => n.fuelType === auth.fuelType ? {
+                      ...n,
+                      status: 'Idle' as PumpStatus,
+                      limitAmount: undefined,
+                      isPostpaid: false,
+                      currentAmount: 0,
+                      currentVolume: 0,
+                      progressPercent: 0,
+                    } : n),
+                  } : d));
+                } else {
+                  pendingPtsAuthRef.current.set(pumpIdToAuth, { ...auth, attempts });
                 }
-              });
-            }, 10);
-          }
+              }
+            });
+          }, 10);
         }
+      }
 
-        return {
-          ...dispenser,
-          nozzles: dispenser.nozzles.map((nozzle, nozzleIdx) => {
-            // Número PTS 1-based = posición en el mapeo de la cara
-            const thisNozzleNumber = nozzleIdx + 1;
-            const isActiveNozzle = checkIsActiveNozzle(nozzle.fuelType, thisNozzleNumber, pumpData);
+      return {
+        ...dispenser,
+        nozzles: dispenser.nozzles.map((nozzle, nozzleIdx) => {
+          // Número PTS 1-based = posición en el mapeo de la cara
+          const thisNozzleNumber = nozzleIdx + 1;
+          const isActiveNozzle = checkIsActiveNozzle(nozzle.fuelType, thisNozzleNumber, pumpData);
 
-            // --- State update logic ---
-            // Only update nozzles from PTS-2 data when:
-            //  a) The nozzle is actively dispensing or end-of-transaction (PTS-2 is authoritative)
-            //  b) The nozzle was 'Authorized' (PTS-2 confirmed the authorization)
-            //  c) The nozzle is offline
-            //  d) Ready = manguera levantada en reposo
-            //
-            // We DON'T override 'Blocked' or 'Prepaid' that the operator set locally
-            // (the PTS-2 can take up to 1-2s to reflect those — optimistic local state).
+          // --- State update logic ---
+          // Only update nozzles from PTS-2 data when:
+          //  a) The nozzle is actively dispensing or end-of-transaction (PTS-2 is authoritative)
+          //  b) The nozzle was 'Authorized' (PTS-2 confirmed the authorization)
+          //  c) The nozzle is offline
+          //  d) Ready = manguera levantada en reposo
+          //
+          // We DON'T override 'Blocked' or 'Prepaid' that the operator set locally
+          // (the PTS-2 can take up to 1-2s to reflect those — optimistic local state).
 
-            if (pts2Status === 'Dispensing' && isActiveNozzle) {
-              // Live dispensing: update volume, amount and progress
-              const fuelPrice = prices.find(p => p.fuelType === nozzle.fuelType)?.price
-                ?? Number(pumpData.price || 0);
-              const vol = resolveLiveDispenseVolume(pumpData, nozzle, fuelPrice);
-              const amt = Number(pumpData.amount ?? nozzle.currentAmount ?? 0);
-              const limit = nozzle.limitAmount;
-              const progress = limit && limit > 0
-                ? Math.min(100, Math.round((amt / limit) * 100))
-                : nozzle.progressPercent;
+          if (pts2Status === 'Dispensing' && isActiveNozzle) {
+            // Live dispensing: update volume, amount and progress
+            const fuelPrice = prices.find(p => p.fuelType === nozzle.fuelType)?.price
+              ?? Number(pumpData.price || 0);
+            const vol = resolveLiveDispenseVolume(pumpData, nozzle, fuelPrice);
+            const amt = Number(pumpData.amount ?? nozzle.currentAmount ?? 0);
+            const limit = nozzle.limitAmount;
+            const progress = limit && limit > 0
+              ? Math.min(100, Math.round((amt / limit) * 100))
+              : nozzle.progressPercent;
 
+            return {
+              ...nozzle,
+              status: 'Dispensing',
+              currentVolume: vol,
+              currentAmount: amt,
+              progressPercent: progress,
+            };
+          }
+
+          // 2) Manguera levantada en Idle → Ready
+          if (pts2Status === 'Ready' && isActiveNozzle) {
+            // No pisar fin de despacho / auth / cobro / captura en curso
+            if (isReadyProtected(nozzle.status) || isCapturingPtsId(nozzle.ptsTransactionId)) {
+              return nozzle;
+            }
+            return {
+              ...nozzle,
+              status: 'Ready',
+            };
+          }
+
+          // Otras mangueras vuelven a Idle si la activa está levantada/despachando
+          if ((pts2Status === 'Ready' || pts2Status === 'Dispensing' || pts2Status === 'EndOfTransaction') && !isActiveNozzle) {
+            if (nozzle.status === 'Blocked' || nozzle.status === 'Prepaid' || nozzle.status === 'Unpaid' || nozzle.status === 'Authorized') {
+              return nozzle;
+            }
+            if (nozzle.status === 'Ready' || nozzle.status === 'Dispensing' || nozzle.status === 'EndOfTransaction') {
+              return { ...nozzle, status: 'Idle' };
+            }
+          }
+
+          if (pts2Status === 'EndOfTransaction' && isActiveNozzle) {
+            // Preferir totales live del ciclo actual. LastVolume/LastAmount del PTS
+            // suelen ser de la trx ANTERIOR si solo levantó/bajó sin surtir.
+            const fuelPrice = prices.find(p => p.fuelType === nozzle.fuelType)?.price
+              ?? Number(pumpData.price || 0);
+            const derivedLive = resolveLiveDispenseVolume(pumpData, nozzle, fuelPrice);
+            const liveVol = Math.max(Number(nozzle.currentVolume || 0), derivedLive);
+            const liveAmt = Number(nozzle.currentAmount || pumpData.amount || 0);
+            // Solo vol/monto > 0 cuenta como despacho real (no un Filling vacío)
+            const hadRealFill = hadRealDispense(liveVol, liveAmt);
+
+            // Solo levantó y bajó manguera → no capturar venta fantasma
+            if (!hadRealFill && !nozzle.ptsTransactionId) {
+              const pumpIdHang = dispenser.id;
+              setTimeout(() => { api.closeTransaction(pumpIdHang); }, 10);
+              pendingPtsAuthRef.current.delete(pumpIdHang);
               return {
                 ...nozzle,
-                status: 'Dispensing',
-                currentVolume: vol,
-                currentAmount: amt,
-                progressPercent: progress,
+                status: 'Idle',
+                currentVolume: 0,
+                currentAmount: 0,
+                progressPercent: 0,
+                limitAmount: undefined,
+                isPostpaid: false,
+                ptsTransactionId: undefined,
               };
             }
 
-            // 2) Manguera levantada en Idle → Ready
-            if (pts2Status === 'Ready' && isActiveNozzle) {
-              // No pisar fin de despacho / auth / cobro / captura en curso
-              if (isReadyProtected(nozzle.status) || isCapturingPtsId(nozzle.ptsTransactionId)) {
-                return nozzle;
-              }
-              return {
-                ...nozzle,
-                status: 'Ready',
-              };
-            }
+            const lastVol = liveVol > 0
+              ? liveVol
+              : resolveLiveDispenseVolume(
+                { volume: pumpData.last_volume ?? pumpData.volume, amount: pumpData.last_amount ?? pumpData.amount, price: pumpData.price },
+                nozzle,
+                fuelPrice,
+              );
+            const lastAmt = liveAmt > 0 ? liveAmt : Number(pumpData.last_amount ?? pumpData.amount ?? 0);
 
-            // Otras mangueras vuelven a Idle si la activa está levantada/despachando
-            if ((pts2Status === 'Ready' || pts2Status === 'Dispensing' || pts2Status === 'EndOfTransaction') && !isActiveNozzle) {
-              if (nozzle.status === 'Blocked' || nozzle.status === 'Prepaid' || nozzle.status === 'Unpaid' || nozzle.status === 'Authorized') {
-                return nozzle;
-              }
-              if (nozzle.status === 'Ready' || nozzle.status === 'Dispensing' || nozzle.status === 'EndOfTransaction') {
-                return { ...nozzle, status: 'Idle' };
-              }
-            }
+            // Estado 4: fin de despacho (manguera aún arriba) — solo totales en UI.
+            // La venta pasa a pendientes de cobro AL COLGAR (flujo contado/autoservicio).
+            if (!nozzle.ptsTransactionId) {
+              const pumpIdCapture = dispenser.id;
+              const nozzleFuelType = nozzle.fuelType;
 
-            if (pts2Status === 'EndOfTransaction' && isActiveNozzle) {
-              // Preferir totales live del ciclo actual. LastVolume/LastAmount del PTS
-              // suelen ser de la trx ANTERIOR si solo levantó/bajó sin surtir.
-              const fuelPrice = prices.find(p => p.fuelType === nozzle.fuelType)?.price
-                ?? Number(pumpData.price || 0);
-              const derivedLive = resolveLiveDispenseVolume(pumpData, nozzle, fuelPrice);
-              const liveVol = Math.max(Number(nozzle.currentVolume || 0), derivedLive);
-              const liveAmt = Number(nozzle.currentAmount || pumpData.amount || 0);
-              // Solo vol/monto > 0 cuenta como despacho real (no un Filling vacío)
-              const hadRealFill = hadRealDispense(liveVol, liveAmt);
-
-              // Solo levantó y bajó manguera → no capturar venta fantasma
-              if (!hadRealFill && !nozzle.ptsTransactionId) {
-                const pumpIdHang = dispenser.id;
-                setTimeout(() => { api.closeTransaction(pumpIdHang); }, 10);
-                pendingPtsAuthRef.current.delete(pumpIdHang);
-                return {
-                  ...nozzle,
-                  status: 'Idle',
-                  currentVolume: 0,
-                  currentAmount: 0,
-                  progressPercent: 0,
-                  limitAmount: undefined,
-                  isPostpaid: false,
-                  ptsTransactionId: undefined,
-                };
-              }
-
-              const lastVol = liveVol > 0
-                ? liveVol
-                : resolveLiveDispenseVolume(
-                    { volume: pumpData.last_volume ?? pumpData.volume, amount: pumpData.last_amount ?? pumpData.amount, price: pumpData.price },
-                    nozzle,
-                    fuelPrice,
-                  );
-              const lastAmt = liveAmt > 0 ? liveAmt : Number(pumpData.last_amount ?? pumpData.amount ?? 0);
-
-              // Estado 4: fin de despacho (manguera aún arriba) — solo totales en UI.
-              // La venta pasa a pendientes de cobro AL COLGAR (flujo contado/autoservicio).
-              if (!nozzle.ptsTransactionId) {
-                const pumpIdCapture = dispenser.id;
-                const nozzleFuelType = nozzle.fuelType;
-
-                setTimeout(async () => {
-                  const captureRes = await api.capturePendingTransaction(pumpIdCapture);
-                  const skipped = !!(captureRes.ok && (captureRes.data as any)?.skipped);
-                  if (skipped || !captureRes.ok) {
-                    // Sin venta real: cerrar PTS; al colgar volverá a Idle
-                    api.closeTransaction(pumpIdCapture);
-                    armAuthCooldown(pumpIdCapture);
-                    setDispensers(prev => prev.map(d => d.id === pumpIdCapture ? {
-                      ...d,
-                      nozzles: d.nozzles.map(n => n.fuelType === nozzleFuelType ? {
-                        ...n,
-                        ptsTransactionId: undefined,
-                        // Mantener EOT visual solo si aún hay totales; si no, Idle
-                        status: (hadRealDispense(lastVol, lastAmt) ? 'EndOfTransaction' : 'Idle') as PumpStatus,
-                        currentVolume: hadRealDispense(lastVol, lastAmt) ? lastVol : 0,
-                        currentAmount: hadRealDispense(lastVol, lastAmt) ? lastAmt : 0,
-                        progressPercent: hadRealDispense(lastVol, lastAmt) ? 100 : 0,
-                        limitAmount: undefined,
-                        isPostpaid: false,
-                      } : n),
-                    } : d));
-                    return;
-                  }
-
-                  const realTrxId = String((captureRes.data as any).trx_id || (captureRes.data as any).id || '');
-                  const capVol = Number((captureRes.data as any).volume ?? lastVol);
-                  const capAmt = Number((captureRes.data as any).amount ?? lastAmt);
-
+              setTimeout(async () => {
+                const captureRes = await api.capturePendingTransaction(pumpIdCapture);
+                const skipped = !!(captureRes.ok && (captureRes.data as any)?.skipped);
+                if (skipped || !captureRes.ok) {
+                  // Sin venta real: cerrar PTS; al colgar volverá a Idle
                   api.closeTransaction(pumpIdCapture);
                   armAuthCooldown(pumpIdCapture);
-
-                  if (!realTrxId || !hadRealDispense(capVol, capAmt)) {
-                    setDispensers(prev => prev.map(d => d.id === pumpIdCapture ? {
-                      ...d,
-                      nozzles: d.nozzles.map(n => n.fuelType === nozzleFuelType ? {
-                        ...n,
-                        status: 'Idle' as PumpStatus,
-                        currentVolume: 0,
-                        currentAmount: 0,
-                        progressPercent: 0,
-                        ptsTransactionId: undefined,
-                      } : n),
-                    } : d));
-                    return;
-                  }
-
-                  // Totales listos; pendientes de cobro se cargan al COLGAR (no aquí)
                   setDispensers(prev => prev.map(d => d.id === pumpIdCapture ? {
                     ...d,
                     nozzles: d.nozzles.map(n => n.fuelType === nozzleFuelType ? {
                       ...n,
-                      status: 'EndOfTransaction' as PumpStatus,
-                      ptsTransactionId: realTrxId,
-                      currentVolume: capVol,
-                      currentAmount: capAmt,
-                      progressPercent: 100,
+                      ptsTransactionId: undefined,
+                      // Mantener EOT visual solo si aún hay totales; si no, Idle
+                      status: (hadRealDispense(lastVol, lastAmt) ? 'EndOfTransaction' : 'Idle') as PumpStatus,
+                      currentVolume: hadRealDispense(lastVol, lastAmt) ? lastVol : 0,
+                      currentAmount: hadRealDispense(lastVol, lastAmt) ? lastAmt : 0,
+                      progressPercent: hadRealDispense(lastVol, lastAmt) ? 100 : 0,
+                      limitAmount: undefined,
+                      isPostpaid: false,
                     } : n),
                   } : d));
-                }, 50);
-
-                return {
-                  ...nozzle,
-                  status: 'EndOfTransaction',
-                  currentVolume: lastVol,
-                  currentAmount: lastAmt,
-                  progressPercent: 100,
-                  ptsTransactionId: '__capturing__',
-                };
-              }
-
-              // Ya capturando/capturado: mantener totales en EndOfTransaction
-              if (
-                nozzle.status === 'EndOfTransaction' ||
-                nozzle.status === 'Dispensing' ||
-                nozzle.status === 'Unpaid' ||
-                isCapturingPtsId(nozzle.ptsTransactionId)
-              ) {
-                return {
-                  ...nozzle,
-                  status: 'EndOfTransaction',
-                  currentVolume: Math.max(lastVol, Number(nozzle.currentVolume || 0)),
-                  currentAmount: Math.max(lastAmt, Number(nozzle.currentAmount || 0)),
-                  progressPercent: 100,
-                };
-              }
-              return nozzle;
-            }
-
-            if (pts2Status === 'Authorized' && isActiveNozzle) {
-              // Confirmed authorized by PTS-2 — keep as Prepaid in UI
-              if (nozzle.status !== 'Prepaid' && nozzle.status !== 'Authorized') {
-                return { ...nozzle, status: 'Prepaid' };
-              }
-            }
-
-            if (pts2Status === 'Offline') {
-              return { ...nozzle, status: 'Offline' };
-            }
-
-            // Estado 5: manguera COLGADA (Idle + Nozzle/NozzleUp = 0).
-            const nozzleHung = pts2Status === 'Idle' && liftedNozzleNumber <= 0;
-
-            if (nozzleHung) {
-              // Contado / autoservicio: al COLGAR → venta a pendientes de cobro
-              if (nozzle.status === 'Unpaid' || nozzle.status === 'EndOfTransaction') {
-                const vol = Number(nozzle.currentVolume || 0);
-                const amt = Number(nozzle.currentAmount || 0);
-                const pumpIdHang = dispenser.id;
-                const stillCapturing = !nozzle.ptsTransactionId || isCapturingPtsId(nozzle.ptsTransactionId);
-
-                if (!hadRealDispense(vol, amt) && stillCapturing) {
-                  setTimeout(() => { api.closeTransaction(pumpIdHang); }, 10);
-                  pendingPtsAuthRef.current.delete(pumpIdHang);
-                  armAuthCooldown(pumpIdHang);
-                  return {
-                    ...nozzle,
-                    status: 'Idle',
-                    currentVolume: 0,
-                    currentAmount: 0,
-                    progressPercent: 0,
-                    isPostpaid: false,
-                    limitAmount: undefined,
-                    ptsTransactionId: undefined,
-                  };
+                  return;
                 }
 
-                // Despacho real: asegurar capture + pasar a cola pendiente al colgar
-                setTimeout(async () => {
-                  if (stillCapturing && hadRealDispense(vol, amt)) {
-                    const captureRes = await api.capturePendingTransaction(pumpIdHang);
-                    const skipped = !!(captureRes.ok && (captureRes.data as any)?.skipped);
-                    if (!skipped && captureRes.ok && captureRes.data) {
-                      const capVol = Number((captureRes.data as any).volume ?? vol);
-                      const capAmt = Number((captureRes.data as any).amount ?? amt);
-                      if (!hadRealDispense(capVol, capAmt)) {
-                        api.closeTransaction(pumpIdHang);
-                        armAuthCooldown(pumpIdHang);
-                        return;
-                      }
-                    }
-                    api.closeTransaction(pumpIdHang);
-                  }
-                  refreshPendingFromDb();
-                  armAuthCooldown(pumpIdHang);
-                }, 10);
+                const realTrxId = String((captureRes.data as any).trx_id || (captureRes.data as any).id || '');
+                const capVol = Number((captureRes.data as any).volume ?? lastVol);
+                const capAmt = Number((captureRes.data as any).amount ?? lastAmt);
 
-                pendingPtsAuthRef.current.delete(pumpIdHang);
-                return {
-                  ...nozzle,
-                  status: 'Idle',
-                  currentVolume: 0,
-                  currentAmount: 0,
-                  progressPercent: 0,
-                  isPostpaid: false,
-                  limitAmount: undefined,
-                  ptsTransactionId: undefined,
-                };
-              }
+                api.closeTransaction(pumpIdCapture);
+                armAuthCooldown(pumpIdCapture);
 
-              // Levantó/autorizó y colgó sin despacho → reposo (incluye Prepaid)
-              if (
-                nozzle.status === 'Ready' ||
-                nozzle.status === 'Authorized' ||
-                nozzle.status === 'Dispensing' ||
-                nozzle.status === 'Prepaid'
-              ) {
-                pendingPtsAuthRef.current.delete(dispenser.id);
-                armAuthCooldown(dispenser.id);
-                return {
-                  ...nozzle,
-                  status: 'Idle',
-                  currentVolume: 0,
-                  currentAmount: 0,
-                  progressPercent: 0,
-                  isPostpaid: false,
-                  limitAmount: undefined,
-                  ptsTransactionId: undefined,
-                };
-              }
+                if (!realTrxId || !hadRealDispense(capVol, capAmt)) {
+                  setDispensers(prev => prev.map(d => d.id === pumpIdCapture ? {
+                    ...d,
+                    nozzles: d.nozzles.map(n => n.fuelType === nozzleFuelType ? {
+                      ...n,
+                      status: 'Idle' as PumpStatus,
+                      currentVolume: 0,
+                      currentAmount: 0,
+                      progressPercent: 0,
+                      ptsTransactionId: undefined,
+                    } : n),
+                  } : d));
+                  return;
+                }
+
+                // Totales listos; pendientes de cobro se cargan al COLGAR (no aquí)
+                setDispensers(prev => prev.map(d => d.id === pumpIdCapture ? {
+                  ...d,
+                  nozzles: d.nozzles.map(n => n.fuelType === nozzleFuelType ? {
+                    ...n,
+                    status: 'EndOfTransaction' as PumpStatus,
+                    ptsTransactionId: realTrxId,
+                    currentVolume: capVol,
+                    currentAmount: capAmt,
+                    progressPercent: 100,
+                  } : n),
+                } : d));
+              }, 50);
+
+              return {
+                ...nozzle,
+                status: 'EndOfTransaction',
+                currentVolume: lastVol,
+                currentAmount: lastAmt,
+                progressPercent: 100,
+                ptsTransactionId: '__capturing__',
+              };
             }
 
+            // Ya capturando/capturado: mantener totales en EndOfTransaction
+            if (
+              nozzle.status === 'EndOfTransaction' ||
+              nozzle.status === 'Dispensing' ||
+              nozzle.status === 'Unpaid' ||
+              isCapturingPtsId(nozzle.ptsTransactionId)
+            ) {
+              return {
+                ...nozzle,
+                status: 'EndOfTransaction',
+                currentVolume: Math.max(lastVol, Number(nozzle.currentVolume || 0)),
+                currentAmount: Math.max(lastAmt, Number(nozzle.currentAmount || 0)),
+                progressPercent: 100,
+              };
+            }
             return nozzle;
-          }),
-        };
-      }));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+          }
+
+          if (pts2Status === 'Authorized' && isActiveNozzle) {
+            // Confirmed authorized by PTS-2 — keep as Prepaid in UI
+            if (nozzle.status !== 'Prepaid' && nozzle.status !== 'Authorized') {
+              return { ...nozzle, status: 'Prepaid' };
+            }
+          }
+
+          if (pts2Status === 'Offline') {
+            return { ...nozzle, status: 'Offline' };
+          }
+
+          // Estado 5: manguera COLGADA (Idle + Nozzle/NozzleUp = 0).
+          const nozzleHung = pts2Status === 'Idle' && liftedNozzleNumber <= 0;
+
+          if (nozzleHung) {
+            // Contado / autoservicio: al COLGAR → venta a pendientes de cobro
+            if (nozzle.status === 'Unpaid' || nozzle.status === 'EndOfTransaction') {
+              const vol = Number(nozzle.currentVolume || 0);
+              const amt = Number(nozzle.currentAmount || 0);
+              const pumpIdHang = dispenser.id;
+              const stillCapturing = !nozzle.ptsTransactionId || isCapturingPtsId(nozzle.ptsTransactionId);
+
+              if (!hadRealDispense(vol, amt) && stillCapturing) {
+                setTimeout(() => { api.closeTransaction(pumpIdHang); }, 10);
+                pendingPtsAuthRef.current.delete(pumpIdHang);
+                armAuthCooldown(pumpIdHang);
+                return {
+                  ...nozzle,
+                  status: 'Idle',
+                  currentVolume: 0,
+                  currentAmount: 0,
+                  progressPercent: 0,
+                  isPostpaid: false,
+                  limitAmount: undefined,
+                  ptsTransactionId: undefined,
+                };
+              }
+
+              // Despacho real: asegurar capture + pasar a cola pendiente al colgar
+              setTimeout(async () => {
+                if (stillCapturing && hadRealDispense(vol, amt)) {
+                  const captureRes = await api.capturePendingTransaction(pumpIdHang);
+                  const skipped = !!(captureRes.ok && (captureRes.data as any)?.skipped);
+                  if (!skipped && captureRes.ok && captureRes.data) {
+                    const capVol = Number((captureRes.data as any).volume ?? vol);
+                    const capAmt = Number((captureRes.data as any).amount ?? amt);
+                    if (!hadRealDispense(capVol, capAmt)) {
+                      api.closeTransaction(pumpIdHang);
+                      armAuthCooldown(pumpIdHang);
+                      return;
+                    }
+                  }
+                  api.closeTransaction(pumpIdHang);
+                }
+                refreshPendingFromDb();
+                armAuthCooldown(pumpIdHang);
+              }, 10);
+
+              pendingPtsAuthRef.current.delete(pumpIdHang);
+              return {
+                ...nozzle,
+                status: 'Idle',
+                currentVolume: 0,
+                currentAmount: 0,
+                progressPercent: 0,
+                isPostpaid: false,
+                limitAmount: undefined,
+                ptsTransactionId: undefined,
+              };
+            }
+
+            // Levantó/autorizó y colgó sin despacho → reposo (incluye Prepaid)
+            if (
+              nozzle.status === 'Ready' ||
+              nozzle.status === 'Authorized' ||
+              nozzle.status === 'Dispensing' ||
+              nozzle.status === 'Prepaid'
+            ) {
+              pendingPtsAuthRef.current.delete(dispenser.id);
+              armAuthCooldown(dispenser.id);
+              return {
+                ...nozzle,
+                status: 'Idle',
+                currentVolume: 0,
+                currentAmount: 0,
+                progressPercent: 0,
+                isPostpaid: false,
+                limitAmount: undefined,
+                ptsTransactionId: undefined,
+              };
+            }
+          }
+
+          return nozzle;
+        }),
+      };
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveState.pumps, liveState.tanks, isSimulating, unitMeasure, isPts2Online]);
 
   // El backend guarda cada UploadPumpTransaction real en pending_transactions
@@ -1177,7 +1246,7 @@ export default function App() {
   useEffect(() => {
     if (isSimulating) return;
     refreshPendingFromDb();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveState.pumps, liveState.tanks, isSimulating]);
 
   const [shiftBrackets, setShiftBrackets] = useState([
@@ -1260,7 +1329,7 @@ export default function App() {
   useEffect(() => {
     if (isSimulating || !isPts2Online) return;
     runAutomaticSdSync({ reason: 'pts-online' });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isSimulating, isPts2Online]);
 
   useVisibilityPolling(
@@ -1317,7 +1386,7 @@ export default function App() {
 
   const handleConfirmPreauth = () => {
     if (preauthorizingPumpId === null) return;
-    
+
     const valLimit = preauthMode === 'Limit' ? parseFloat(preauthAmount) : undefined;
     if (preauthMode === 'Limit' && (!valLimit || isNaN(valLimit) || valLimit <= 0)) {
       alert('Por favor ingrese un monto o volumen válido para pre-autorizar.');
@@ -1364,7 +1433,7 @@ export default function App() {
     const getModeLabel = () => {
       if (preauthMode === 'Limit') {
         return preauthLimitType === 'Amount'
-          ? `Prepago $${valLimit?.toFixed(2)}`
+          ? `Prepago ${currencySymbol}${valLimit?.toFixed(2)}`
           : `Prepago ${valLimit?.toFixed(2)} ${unitMeasure === 'Galones' ? 'Gal' : 'L'}`;
       }
       return 'Tanque Lleno';
@@ -1375,7 +1444,7 @@ export default function App() {
       dateTime: `Hoy ${timeStr}`,
       pumpName: `Cara ${preauthorizingPumpId} (${preauthFuelGrade})`,
       volume: preauthMode === 'Limit' && preauthLimitType === 'Volume' && valLimit ? `${valLimit.toFixed(3)} ${unitMeasure === 'Galones' ? 'Gal' : 'L'}` : '0.000 Gal',
-      amount: preauthMode === 'Full' ? 'Tanque Lleno' : (preauthMode === 'Limit' && preauthLimitType === 'Amount' && valLimit ? `$${valLimit.toFixed(2)}` : 'S/L'),
+      amount: preauthMode === 'Full' ? 'Tanque Lleno' : (preauthMode === 'Limit' && preauthLimitType === 'Amount' && valLimit ? `${currencySymbol}${valLimit.toFixed(2)}` : 'S/L'),
       paymentType: preauthMode === 'Full' ? 'Postpago' : 'Pre-auth',
       message: `Cara ${preauthorizingPumpId}: ${getModeLabel()} enviado al PTS-2 — levante la manguera de ${preauthFuelGrade} para surtir`,
       isCustomNote: true
@@ -1726,10 +1795,10 @@ export default function App() {
       dateTime: `Hoy ${timeStr}`,
       pumpName: `Cara ${dispenserId} (${fuelType === 'Regular Unleaded' ? 'Regular' : fuelType === 'Premium Unleaded' ? 'Súper' : 'Diesel'})`,
       volume: wasDispensing ? `${stoppedVolume.toFixed(3)} Gal` : '0.000 Gal',
-      amount: wasDispensing ? `$${stoppedAmount.toFixed(2)}` : '$0.00',
+      amount: wasDispensing ? `${currencySymbol}${stoppedAmount.toFixed(2)}` : `${currencySymbol}0.00`,
       paymentType: wasDispensing ? 'Hose Pend.' : 'S.O.S',
       message: wasDispensing
-        ? `■ Despacho detenido manualmente en Cara ${dispenserId} (${fuelType === 'Regular Unleaded' ? 'Regular' : fuelType === 'Premium Unleaded' ? 'Súper' : 'Diesel'}). ${stoppedVolume.toFixed(3)} Gal · $${stoppedAmount.toFixed(2)} agregados a despachos pendientes.`
+        ? `■ Despacho detenido manualmente en Cara ${dispenserId} (${fuelType === 'Regular Unleaded' ? 'Regular' : fuelType === 'Premium Unleaded' ? 'Súper' : 'Diesel'}). ${stoppedVolume.toFixed(3)} Gal · ${currencySymbol}${stoppedAmount.toFixed(2)} agregados a despachos pendientes.`
         : `🛑 PARADA DE EMERGENCIA en Cara ${dispenserId} - Manguera ${fuelType === 'Regular Unleaded' ? 'Regular' : fuelType === 'Premium Unleaded' ? 'Súper' : 'Diesel'} (sin despacho activo).`,
       isCustomNote: true
     };
@@ -1827,7 +1896,7 @@ export default function App() {
         dateTime: `Hoy ${timeStr}`,
         pumpName: `Cara ${dispenserId}`,
         volume: '0.00 Gal',
-        amount: '$0.00',
+        amount: `${currencySymbol}0.00`,
         paymentType: 'Stop',
         message: `Mando de Detener (PumpStop) enviado a la Cara ${dispenserId} (${fuelType})`,
         isCustomNote: true
@@ -1869,7 +1938,7 @@ export default function App() {
       dateTime: `Hoy ${timeStr}`,
       pumpName: `Cara ${dispenserId}`,
       volume: '0.00 Gal',
-      amount: '$0.00',
+      amount: `${currencySymbol}0.00`,
       paymentType: 'Reset',
       message: `Manguera ${fuelType === 'Regular Unleaded' ? 'Regular' : fuelType === 'Premium Unleaded' ? 'Súper' : 'Diesel'} de la Cara ${dispenserId} desbloqueada y armada exitosamente.`,
       isCustomNote: true
@@ -2048,9 +2117,9 @@ export default function App() {
         dateTime: `Hoy ${timeStr}`,
         pumpName: `Cara ${dispenserId}`,
         volume: formatVolume(collectedVolume, unitMeasure),
-        amount: `$${collectedAmount.toFixed(2)}`,
+        amount: `${currencySymbol}${collectedAmount.toFixed(2)}`,
         paymentType: paymentType,
-        message: `✓ Pago Recibido: Cobro de $${collectedAmount.toFixed(2)} liquidado con ${methodLabels[paymentType]} para la Cara ${dispenserId} (${fuelType}).`,
+        message: `✓ Pago Recibido: Cobro de ${currencySymbol}${collectedAmount.toFixed(2)} liquidado con ${methodLabels[paymentType]} para la Cara ${dispenserId} (${fuelType}).`,
         isCustomNote: true
       };
       setAlerts(prev => [customAlert, ...prev]);
@@ -2149,7 +2218,7 @@ export default function App() {
     const gradeId = await resolvePtsFuelGradeId(fuelType);
     const result = await api.setFuelGradesPrices([{ fuelGradeId: gradeId, price: newPrice / (unitMeasure === 'Galones' ? 3.785411784 : 1) }]);
     if (!result.ok) throw new Error(result.error || 'No se pudo verificar el precio');
-    const grades = result.data as Record<string, Record<string, {status: string}>>;
+    const grades = result.data as Record<string, Record<string, { status: string }>>;
     if (Object.values(grades || {}).some(pumps => Object.values(pumps).some(p => p.status !== 'Applied'))) {
       throw new Error('Precio parcialmente aplicado: revise las bombas desconectadas antes de continuar.');
     }
@@ -2352,41 +2421,51 @@ export default function App() {
   // Consolidate all pending nozzle transactions into the main transactions history
   const handleConsolidateAllPending = () => {
     const allNewTransactions: Transaction[] = [];
-    
-    setDispensers(prevDispensers => {
-      return prevDispensers.map(d => {
-        return {
-          ...d,
-          nozzles: d.nozzles.map(n => {
-            if (n.pendingTransactions && n.pendingTransactions.length > 0) {
-              const formatted = n.pendingTransactions.map(pt => ({
-                id: pt.id,
-                dateTime: pt.dateTime,
-                pumpId: d.id,
-                pumpName: `Cara ${d.id} (${n.fuelType === 'Regular Unleaded' ? 'Regular' : n.fuelType === 'Premium Unleaded' ? 'Super' : 'Diesel'})`,
-                volume: pt.volume,
-                amount: pt.amount,
-                fuelType: pt.fuelType,
-                paymentType: pt.billingType || 'Auto-Lote'
-              }));
-              allNewTransactions.push(...formatted);
-              return {
-                ...n,
-                pendingTransactions: []
-              };
-            }
-            return n;
-          })
-        };
-      });
-    });
+    for (const d of dispensersRef.current) {
+      for (const n of d.nozzles) {
+        if (n.pendingTransactions && n.pendingTransactions.length > 0) {
+          const formatted = n.pendingTransactions.map(pt => ({
+            id: pt.id,
+            dateTime: pt.dateTime,
+            pumpId: d.id,
+            pumpName: `Cara ${d.id} (${n.fuelType === 'Regular Unleaded' ? 'Regular' : n.fuelType === 'Premium Unleaded' ? 'Super' : 'Diesel'})`,
+            volume: pt.volume,
+            amount: pt.amount,
+            fuelType: pt.fuelType,
+            paymentType: pt.billingType || 'Auto-Lote',
+            shiftId: shiftDetails.shiftId,
+          }));
+          allNewTransactions.push(...formatted);
+        }
+      }
+    }
 
     if (allNewTransactions.length > 0) {
-      setTransactions(prev => [...allNewTransactions, ...prev]);
-      
+      setDispensers(prevDispensers =>
+        prevDispensers.map(d => ({
+          ...d,
+          nozzles: d.nozzles.map(n =>
+            n.pendingTransactions && n.pendingTransactions.length > 0
+              ? { ...n, pendingTransactions: [] }
+              : n
+          ),
+        }))
+      );
+
+      setTransactions(prev => {
+        const seen = new Set(prev.map(t => t.id));
+        const fresh = allNewTransactions.filter(t => !seen.has(t.id));
+        return [...fresh, ...prev];
+      });
+
       // Move pending rows into the final backend ledger
-      allNewTransactions.forEach(tx => {
-        processPendingTransactionInBackend(tx.pumpId, tx.id, tx.fuelType, tx.volume, tx.amount, tx.paymentType, 'Bajada');
+      void Promise.all(
+        allNewTransactions.map(tx =>
+          processPendingTransactionInBackend(tx.pumpId, tx.id, tx.fuelType, tx.volume, tx.amount, tx.paymentType, 'Bajada')
+        )
+      ).finally(() => {
+        refreshPendingFromDb();
+        if (shiftDetails.shiftId) reloadShiftTransactions(shiftDetails.shiftId);
       });
 
       // Update alerts with batch consolidated notification
@@ -2397,14 +2476,14 @@ export default function App() {
         dateTime: `Hoy ${timeStr}`,
         pumpName: 'SISTEMA',
         volume: `${allNewTransactions.reduce((acc, t) => acc + t.volume, 0).toFixed(3)} G`,
-        amount: `$${allNewTransactions.reduce((acc, t) => acc + t.amount, 0).toFixed(2)}`,
+        amount: `${currencySymbol}${allNewTransactions.reduce((acc, t) => acc + t.amount, 0).toFixed(2)}`,
         paymentType: 'Auto-Batch',
         message: `Consolidación de ${allNewTransactions.length} despachos acumulados finalizada correctamente (Ciclo 5 min).`,
         isCustomNote: true
       };
       setAlerts(prev => [summaryAlert, ...prev]);
     }
-    
+
     setConsolidationSeconds(300); // Reset timer
   };
 
@@ -2435,7 +2514,7 @@ export default function App() {
     const randomTrxId = `TRX-${Math.floor(200 + Math.random() * 800)}`;
     const now = new Date();
     const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    
+
     // Calculate volume based on price
     const unitPrice = prices.find(p => p.fuelType === fuelType)?.price || 4.19;
     const amount = parseFloat((30 + Math.random() * 40).toFixed(2));
@@ -2481,7 +2560,7 @@ export default function App() {
       dateTime: `Simulado ${timeStr}`,
       pumpName: `Cara ${dispenserId}`,
       volume: `${volume.toFixed(3)} Gal`,
-      amount: `$${amount.toFixed(2)}`,
+      amount: `${currencySymbol}${amount.toFixed(2)}`,
       paymentType: 'Auto-Sim.',
       message: `Despacho de prueba generado en manguera ${fuelType === 'Regular Unleaded' ? 'Regular' : fuelType === 'Premium Unleaded' ? 'Super' : 'Diesel'}.`,
     };
@@ -2504,6 +2583,136 @@ export default function App() {
     createdAt: Date.now(),
   });
 
+  const processSelectedNozzleTrxsCore = (
+    dispenserId: number,
+    fuelType: FuelType,
+    trxIds: string[],
+    billingType: 'Bajada' | 'Ticket' | 'Factura' = 'Bajada',
+    clientName?: string,
+    clientRuc?: string,
+    documentNumber?: string,
+    paymentMethodLabel?: string,
+    fallbackLines?: Array<{ id: string; volume: number; amount: number; dateTime?: string }>
+  ): { combined: NozzleTransaction | null; done: Promise<void> } => {
+    const trxIdSet = new Set(trxIds);
+    const dispenser = dispensersRef.current.find(d => d.id === dispenserId);
+    const extractedById = new Map<string, NozzleTransaction>();
+
+    if (dispenser) {
+      for (const n of dispenser.nozzles) {
+        for (const t of n.pendingTransactions || []) {
+          if (trxIdSet.has(t.id) && !extractedById.has(t.id)) {
+            extractedById.set(t.id, { ...t, status: 'Processed', billingType });
+          }
+        }
+      }
+    }
+
+    if (fallbackLines && fallbackLines.length > 0) {
+      const nowLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      for (const fl of fallbackLines) {
+        if (trxIdSet.has(fl.id) && !extractedById.has(fl.id)) {
+          extractedById.set(fl.id, {
+            id: fl.id,
+            dateTime: fl.dateTime || nowLabel,
+            dispenserId,
+            volume: fl.volume,
+            amount: fl.amount,
+            fuelType,
+            status: 'Processed',
+            billingType,
+            createdAt: Date.now(),
+          });
+        }
+      }
+    }
+
+    const processedTrxs = Array.from(extractedById.values());
+
+    setDispensers(prev => prev.map(d => {
+      if (d.id !== dispenserId) return d;
+      return {
+        ...d,
+        nozzles: d.nozzles.map(n => {
+          const trxs = n.pendingTransactions || [];
+          if (trxs.length === 0) return n;
+          const remaining = trxs.filter(t => !trxIdSet.has(t.id));
+          return remaining.length === trxs.length ? n : { ...n, pendingTransactions: remaining };
+        }),
+      };
+    }));
+
+    if (processedTrxs.length === 0) {
+      return { combined: null, done: Promise.resolve() };
+    }
+
+    const effectivePaymentType = paymentMethodLabel || (billingType === 'Factura' ? 'Tarjeta' : 'Efectivo');
+    const fuelShort =
+      fuelType === 'Regular Unleaded'
+        ? 'Regular'
+        : fuelType === 'Premium Unleaded'
+          ? 'Super'
+          : fuelType === 'Diesel'
+            ? 'Diesel'
+            : fuelType;
+
+    const formattedTransactions: Transaction[] = processedTrxs.map(pTx => ({
+      id: pTx.id,
+      dateTime: pTx.dateTime,
+      pumpId: dispenserId,
+      pumpName: `Cara ${dispenserId} (${fuelShort})`,
+      volume: pTx.volume,
+      amount: pTx.amount,
+      fuelType: pTx.fuelType || fuelType,
+      paymentType: effectivePaymentType,
+      shiftId: shiftDetails.shiftId,
+    }));
+
+    setTransactions(prev => {
+      const seen = new Set(prev.map(t => t.id));
+      const fresh = formattedTransactions.filter(t => !seen.has(t.id));
+      return [...fresh, ...prev];
+    });
+
+    // Move from pending_transactions into pump_transactions in the backend ledger
+    const activeShiftId = shiftDetails.shiftId;
+    const done = Promise.all(
+      processedTrxs.map(pTx =>
+        processPendingTransactionInBackend(
+          dispenserId,
+          pTx.id,
+          pTx.fuelType || fuelType,
+          pTx.volume,
+          pTx.amount,
+          effectivePaymentType,
+          billingType,
+          documentNumber,
+          activeShiftId
+        )
+      )
+    ).then(() => {
+      refreshPendingFromDb();
+      if (activeShiftId) reloadShiftTransactions(activeShiftId);
+    });
+
+    // Trigger safety log note
+    const now = new Date();
+    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const combinedTx = buildCombinedNozzleTransaction(processedTrxs, dispenserId, fuelType, documentNumber);
+    const verifyNote: ShiftAlert = {
+      id: `SYS-${Math.random()}`,
+      dateTime: `Hoy ${timeStr}`,
+      pumpName: `Cara ${dispenserId}`,
+      volume: `${combinedTx.volume.toFixed(3)} ${unitMeasure === 'Galones' ? 'Gal' : 'L'}`,
+      amount: `${currencySymbol}${combinedTx.amount.toFixed(2)}`,
+      paymentType: billingType,
+      message: `${processedTrxs.length === 1 ? `Despacho ${processedTrxs[0].id}` : `Lote de ${processedTrxs.length} despachos`} procesado como ${billingType === 'Factura' ? `Factura (RUC: ${clientRuc || '—'})` : billingType === 'Ticket' ? 'Ticket de Venta' : 'Bajada directa'}${clientName ? ` — ${clientName}` : ''}.`,
+      isCustomNote: true
+    };
+    setAlerts(prev => [verifyNote, ...prev]);
+    return { combined: combinedTx, done };
+  };
+
   const handleProcessSelectedNozzleTrxs = (
     dispenserId: number,
     fuelType: FuelType,
@@ -2511,79 +2720,21 @@ export default function App() {
     billingType: 'Bajada' | 'Ticket' | 'Factura' = 'Bajada',
     clientName?: string,
     clientRuc?: string,
-    documentNumber?: string
+    documentNumber?: string,
+    paymentMethodLabel?: string,
+    fallbackLines?: Array<{ id: string; volume: number; amount: number; dateTime?: string }>
   ): NozzleTransaction | null => {
-    let processedTrxs: NozzleTransaction[] = [];
-    const trxIdSet = new Set(trxIds);
-    
-    setDispensers(prev => prev.map(d => {
-      if (d.id === dispenserId) {
-        return {
-          ...d,
-          nozzles: d.nozzles.map(n => {
-            if (n.fuelType === fuelType) {
-              const trxs = n.pendingTransactions || [];
-              processedTrxs = trxs
-                .filter(t => trxIdSet.has(t.id))
-                .map(t => ({ ...t, status: 'Processed', billingType }));
-              return {
-                ...n,
-                pendingTransactions: trxs.filter(t => !trxIdSet.has(t.id))
-              };
-            }
-            return n;
-          })
-        };
-      }
-      return d;
-    }));
-
-    if (processedTrxs.length > 0) {
-      const formattedTransactions: Transaction[] = processedTrxs.map(pTx => ({
-        id: pTx.id,
-        dateTime: pTx.dateTime,
-        pumpId: dispenserId,
-        pumpName: `Cara ${dispenserId} (${fuelType === 'Regular Unleaded' ? 'Regular' : fuelType === 'Premium Unleaded' ? 'Super' : 'Diesel'})`,
-        volume: pTx.volume,
-        amount: pTx.amount,
-        fuelType: pTx.fuelType,
-        paymentType: billingType === 'Factura' ? 'Credit Card' : 'Cash' // Map paymentType
-      }));
-
-      setTransactions(prev => [...formattedTransactions, ...prev]);
-
-      // Move from pending_transactions into pump_transactions in the backend ledger
-      processedTrxs.forEach((pTx) => {
-        processPendingTransactionInBackend(
-          dispenserId,
-          pTx.id,
-          pTx.fuelType,
-          pTx.volume,
-          pTx.amount,
-          billingType === 'Factura' ? 'Credit Card' : 'Cash',
-          billingType,
-          documentNumber
-        );
-      });
-
-      // Trigger safety log note
-      const now = new Date();
-      const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const combinedTx = buildCombinedNozzleTransaction(processedTrxs, dispenserId, fuelType, documentNumber);
-      const verifyNote: ShiftAlert = {
-        id: `SYS-${Math.random()}`,
-        dateTime: `Hoy ${timeStr}`,
-        pumpName: `Cara ${dispenserId}`,
-        volume: `${combinedTx.volume.toFixed(3)} Gal`,
-        amount: `$${combinedTx.amount.toFixed(2)}`,
-        paymentType: billingType,
-        message: `${processedTrxs.length === 1 ? `Despacho ${processedTrxs[0].id}` : `Lote de ${processedTrxs.length} despachos`} procesado como ${billingType === 'Factura' ? `Factura (RUC: ${clientRuc || '—'})` : billingType === 'Ticket' ? 'Ticket de Venta' : 'Bajada directa'}.`,
-        isCustomNote: true
-      };
-      setAlerts(prev => [verifyNote, ...prev]);
-      return combinedTx;
-    }
-    return null;
+    return processSelectedNozzleTrxsCore(
+      dispenserId,
+      fuelType,
+      trxIds,
+      billingType,
+      clientName,
+      clientRuc,
+      documentNumber,
+      paymentMethodLabel,
+      fallbackLines
+    ).combined;
   };
 
   // Process single pending nozzle transaction manually
@@ -2601,69 +2752,84 @@ export default function App() {
 
   // Process all pending transactions of a specific nozzle
   const handleProcessAllNozzleTrxs = (dispenserId: number, fuelType: FuelType) => {
-    const newTransactions: Transaction[] = [];
-    
-    setDispensers(prev => prev.map(d => {
-      if (d.id === dispenserId) {
-        return {
-          ...d,
-          nozzles: d.nozzles.map(n => {
-            if (n.fuelType === fuelType) {
-              const trxs = n.pendingTransactions || [];
-              const formatted = trxs.map(pt => ({
-                id: pt.id,
-                dateTime: pt.dateTime,
-                pumpId: d.id,
-                pumpName: `Cara ${d.id} (${n.fuelType === 'Regular Unleaded' ? 'Regular' : n.fuelType === 'Premium Unleaded' ? 'Super' : 'Diesel'})`,
-                volume: pt.volume,
-                amount: pt.amount,
-                fuelType: pt.fuelType,
-                paymentType: 'Cash' as const
-              }));
-              newTransactions.push(...formatted);
-              return {
-                ...n,
-                pendingTransactions: []
-              };
-            }
-            return n;
-          })
-        };
-      }
-      return d;
+    const dispenser = dispensersRef.current.find(d => d.id === dispenserId);
+    const nozzle = dispenser?.nozzles.find(n => n.fuelType === fuelType);
+    const trxs = nozzle?.pendingTransactions || [];
+    if (trxs.length === 0) return;
+
+    const newTransactions: Transaction[] = trxs.map(pt => ({
+      id: pt.id,
+      dateTime: pt.dateTime,
+      pumpId: dispenserId,
+      pumpName: `Cara ${dispenserId} (${fuelType === 'Regular Unleaded' ? 'Regular' : fuelType === 'Premium Unleaded' ? 'Super' : 'Diesel'})`,
+      volume: pt.volume,
+      amount: pt.amount,
+      fuelType: pt.fuelType,
+      paymentType: 'Cash' as const,
+      shiftId: shiftDetails.shiftId,
     }));
 
-    if (newTransactions.length > 0) {
-      setTransactions(prev => [...newTransactions, ...prev]);
-
-      // Move pending rows into the final backend ledger
-      newTransactions.forEach(tx => {
-        processPendingTransactionInBackend(tx.pumpId, tx.id, tx.fuelType, tx.volume, tx.amount, tx.paymentType, 'Bajada');
-      });
-
-      const now = new Date();
-      const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const summaryAlert: ShiftAlert = {
-        id: `SYS-AL-${Math.random()}`,
-        dateTime: `Hoy ${timeStr}`,
-        pumpName: `Cara ${dispenserId}`,
-        volume: `${newTransactions.reduce((acc, t) => acc + t.volume, 0).toFixed(3)} ${unitMeasure === 'Galones' ? 'Gal' : 'L'}`,
-        amount: `${currencySymbol}${newTransactions.reduce((acc, t) => acc + t.amount, 0).toFixed(2)}`,
-        paymentType: 'Manguera-Batch',
-        message: `Vaciado y procesamiento de lote completo (${newTransactions.length} despachos) de la manguera finalizado correctamente por el operador.`,
-        isCustomNote: true
+    setDispensers(prev => prev.map(d => {
+      if (d.id !== dispenserId) return d;
+      return {
+        ...d,
+        nozzles: d.nozzles.map(n =>
+          n.fuelType === fuelType ? { ...n, pendingTransactions: [] } : n
+        ),
       };
-      setAlerts(prev => [summaryAlert, ...prev]);
-    }
+    }));
+
+    setTransactions(prev => {
+      const seen = new Set(prev.map(t => t.id));
+      const fresh = newTransactions.filter(t => !seen.has(t.id));
+      return [...fresh, ...prev];
+    });
+
+    // Move pending rows into the final backend ledger
+    void Promise.all(
+      newTransactions.map(tx =>
+        processPendingTransactionInBackend(tx.pumpId, tx.id, tx.fuelType, tx.volume, tx.amount, tx.paymentType, 'Bajada')
+      )
+    ).finally(() => {
+      refreshPendingFromDb();
+      if (shiftDetails.shiftId) reloadShiftTransactions(shiftDetails.shiftId);
+    });
+
+    const now = new Date();
+    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const summaryAlert: ShiftAlert = {
+      id: `SYS-AL-${Math.random()}`,
+      dateTime: `Hoy ${timeStr}`,
+      pumpName: `Cara ${dispenserId}`,
+      volume: `${newTransactions.reduce((acc, t) => acc + t.volume, 0).toFixed(3)} ${unitMeasure === 'Galones' ? 'Gal' : 'L'}`,
+      amount: `${currencySymbol}${newTransactions.reduce((acc, t) => acc + t.amount, 0).toFixed(2)}`,
+      paymentType: 'Manguera-Batch',
+      message: `Vaciado y procesamiento de lote completo (${newTransactions.length} despachos) de la manguera finalizado correctamente por el operador.`,
+      isCustomNote: true
+    };
+    setAlerts(prev => [summaryAlert, ...prev]);
   };
 
   useEffect(() => {
     const onBillingUpdated = (ev: Event) => {
       const detail = (ev as CustomEvent<BillingConfig>).detail;
       if (detail) setBillingConfig(detail);
+      fetchSystemSettings();
+    };
+    const onReconciliationUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ mode?: string }>).detail;
+      if (detail?.mode === 'manual') {
+        setReconciliationRequired(true);
+      } else if (detail?.mode === 'automatic') {
+        setReconciliationRequired(false);
+      }
     };
     window.addEventListener(BILLING_CONFIG_UPDATED_EVENT, onBillingUpdated);
-    return () => window.removeEventListener(BILLING_CONFIG_UPDATED_EVENT, onBillingUpdated);
+    window.addEventListener(RECONCILIATION_CONFIG_UPDATED_EVENT, onReconciliationUpdated);
+    return () => {
+      window.removeEventListener(BILLING_CONFIG_UPDATED_EVENT, onBillingUpdated);
+      window.removeEventListener(RECONCILIATION_CONFIG_UPDATED_EVENT, onReconciliationUpdated);
+    };
   }, []);
 
   // Keep active shift operator synchronized with logged-in user
@@ -2675,6 +2841,9 @@ export default function App() {
       }));
       void api.getBillingConfig().then((res) => {
         if (res.ok && res.data) setBillingConfig(res.data);
+      });
+      void api.listFiscalDocuments({ limit: 1 }).then((res) => {
+        if (res.ok && res.data && res.data.length > 0) setLastFiscalDoc(res.data[0]);
       });
     }
   }, [currentUser]);
@@ -2734,9 +2903,9 @@ export default function App() {
             dateTime: `Hoy ${timeStr}`,
             pumpName: 'SISTEMA',
             volume: '0.00 Gal',
-            amount: `$0.00`,
+            amount: `${currencySymbol}0.00`,
             paymentType: 'Auto',
-            message: `Precio programado aplicado para ${newSp.fuelType}: $${newSp.newPrice.toFixed(2)}/Gal`,
+            message: `Precio programado aplicado para ${newSp.fuelType}: ${currencySymbol}${newSp.newPrice.toFixed(2)}/Gal`,
             isCustomNote: true
           };
           setAlerts(currentAlerts => [newAlert, ...currentAlerts]);
@@ -2746,7 +2915,7 @@ export default function App() {
             position: 'top-end',
             icon: 'success',
             title: 'Precio programado aplicado',
-            text: `${newSp.fuelType}: $${newSp.newPrice.toFixed(2)}/Gal`,
+            text: `${newSp.fuelType}: ${currencySymbol}${newSp.newPrice.toFixed(2)}/Gal`,
             showConfirmButton: false,
             timer: 5000,
             timerProgressBar: true,
@@ -2839,7 +3008,7 @@ export default function App() {
             dateTime: `Hoy ${timeStr}`,
             pumpName: `Cara ${pTx.dispenserId}`,
             volume: `${pTx.volume.toFixed(3)} G`,
-            amount: `$${pTx.amount.toFixed(2)}`,
+            amount: `${currencySymbol}${pTx.amount.toFixed(2)}`,
             paymentType: 'Auto-Cons.',
             message: `Despacho ${pTx.id} consolidado automáticamente (tiempo límite de ${autoConsolidateMinutesRef.current} min por despacho superado).`,
             isCustomNote: true
@@ -2920,11 +3089,11 @@ export default function App() {
         if (active) {
           const opening = Array.isArray(active.opening_counters)
             ? active.opening_counters.map((row: any) => ({
-                pump_id: Number(row.pump_id),
-                pump_name: row.pump_name,
-                volume: Number(row.volume || 0),
-                amount: Number(row.amount || 0),
-              }))
+              pump_id: Number(row.pump_id),
+              pump_name: row.pump_name,
+              volume: Number(row.volume || 0),
+              amount: Number(row.amount || 0),
+            }))
             : undefined;
           setShiftDetails({
             shiftId: active.shift_id,
@@ -3183,14 +3352,14 @@ export default function App() {
 
     const closedShiftName = getShiftNameFromId(shiftDetails.shiftId, shiftBrackets);
     const counterBreakdown = dispensersSnapshot.map(d => ({
-      pump_id:        d.id,
-      pump_name:      d.name,
-      system_volume:  allShiftTransactions.filter(t => t.pumpId === d.id).reduce((s, t) => s + t.volume, 0),
-      system_amount:  allShiftTransactions.filter(t => t.pumpId === d.id).reduce((s, t) => s + t.amount, 0),
+      pump_id: d.id,
+      pump_name: d.name,
+      system_volume: allShiftTransactions.filter(t => t.pumpId === d.id).reduce((s, t) => s + t.volume, 0),
+      system_amount: allShiftTransactions.filter(t => t.pumpId === d.id).reduce((s, t) => s + t.amount, 0),
       closing_volume: mechCounters[d.id]?.vol ?? 0,
       closing_amount: mechCounters[d.id]?.amt ?? 0,
-      mech_volume:    mechCounters[d.id]?.vol ?? 0,
-      mech_amount:    mechCounters[d.id]?.amt ?? 0,
+      mech_volume: mechCounters[d.id]?.vol ?? 0,
+      mech_amount: mechCounters[d.id]?.amt ?? 0,
       dispatch_count: allShiftTransactions.filter(t => t.pumpId === d.id).length,
     }));
 
@@ -3244,11 +3413,11 @@ export default function App() {
     if (newShift?.shift_id) {
       const opening = Array.isArray(newShift.opening_counters)
         ? newShift.opening_counters.map((row: any) => ({
-            pump_id: Number(row.pump_id),
-            pump_name: row.pump_name,
-            volume: Number(row.volume || 0),
-            amount: Number(row.amount || 0),
-          }))
+          pump_id: Number(row.pump_id),
+          pump_name: row.pump_name,
+          volume: Number(row.volume || 0),
+          amount: Number(row.amount || 0),
+        }))
         : undefined;
       setShiftDetails({
         shiftId: newShift.shift_id,
@@ -3268,11 +3437,11 @@ export default function App() {
         if (!active?.shift_id) return;
         const openingRows = Array.isArray(active.opening_counters)
           ? active.opening_counters.map((row: any) => ({
-              pump_id: Number(row.pump_id),
-              pump_name: row.pump_name,
-              volume: Number(row.volume || 0),
-              amount: Number(row.amount || 0),
-            }))
+            pump_id: Number(row.pump_id),
+            pump_name: row.pump_name,
+            volume: Number(row.volume || 0),
+            amount: Number(row.amount || 0),
+          }))
           : opening;
         setShiftDetails({
           shiftId: active.shift_id,
@@ -3292,15 +3461,15 @@ export default function App() {
     }
 
     api.printClosure({
-      shift_id:          shiftDetails.shiftId,
-      shift_name:        closedShiftName,
-      operator_name:     shiftDetails.operatorName,
-      start_time:        shiftDetails.startTime,
-      end_time:          endTimeStr,
-      total_sales:       totalSales,
-      total_volume:      totalVolume,
+      shift_id: shiftDetails.shiftId,
+      shift_name: closedShiftName,
+      operator_name: shiftDetails.operatorName,
+      start_time: shiftDetails.startTime,
+      end_time: endTimeStr,
+      total_sales: totalSales,
+      total_volume: totalVolume,
       transaction_count: transactionCount,
-      fuel_breakdown:    fuelBreakdown,
+      fuel_breakdown: fuelBreakdown,
       payment_breakdown: paymentBreakdown,
       counter_breakdown: printedBreakdown,
     }).catch(err => console.error("Error printing physical closure:", err));
@@ -3322,12 +3491,12 @@ export default function App() {
     if (newShift?.shift_id) {
       const nextShiftName = getShiftNameFromId(newShift.shift_id, shiftBrackets);
       api.printNextShift({
-        shift_id:            newShift.shift_id,
-        shift_name:          nextShiftName,
-        previous_shift_id:   shiftDetails.shiftId,
+        shift_id: newShift.shift_id,
+        shift_name: nextShiftName,
+        previous_shift_id: shiftDetails.shiftId,
         previous_shift_name: closedShiftName,
-        operator_name:       newShift.operator_name,
-        start_time:          newShift.start_time
+        operator_name: newShift.operator_name,
+        start_time: newShift.start_time
       }).catch(err => console.error("Error printing physical next shift:", err));
     }
 
@@ -3410,7 +3579,7 @@ export default function App() {
             if (n.status === 'Dispensing' && isTriggerActive) {
               isUpdated = true;
               hasDispensingNozzle = true;
-              
+
               // Get current price
               const activePriceObj = prices.find(p => p.fuelType === n.fuelType);
               const activePrice = activePriceObj ? activePriceObj.price : 4.19;
@@ -3534,7 +3703,8 @@ export default function App() {
     amount: number,
     paymentType: string,
     documentType?: 'Bajada' | 'Ticket' | 'Factura',
-    documentNumber?: string
+    documentNumber?: string,
+    shiftId?: string
   ): Promise<void> => {
     const nozzleNumber = resolveNozzleForPump(pumpId, fuelType);
     const processPayload = {
@@ -3543,14 +3713,18 @@ export default function App() {
       document_type: documentType,
       document_number: documentNumber,
       cashier_name: currentUser?.name,
+      shift_id: shiftId || shiftDetails.shiftId || undefined,
     };
 
     // Se retorna la promesa (antes era "fire and forget") para que el cierre
-    // de turno pueda esperar a que estas liquidaciones terminen de verdad
-    // antes de pedirle al backend que cierre — si no, /shifts/close puede
-    // encontrar el pendiente todavía sin procesar y rechazar el cierre.
+    // de turno y el checkout puedan esperar a que estas liquidaciones terminen.
     return api.processPendingTransaction(pumpId, trxId, processPayload).then(async res => {
       if (!res.ok) {
+        const isNotFound = Boolean(res.error?.includes('(404)'));
+        if (!isNotFound) {
+          console.error(`[processPendingTransactionInBackend] Error procesando pending ${trxId}:`, res.error);
+          return;
+        }
         const pendingRes = await api.savePendingTransaction(pumpId, trxId, nozzleNumber, volume, amount, fuelType);
         if (pendingRes.ok) {
           await api.processPendingTransaction(pumpId, trxId, processPayload);
@@ -3563,9 +3737,9 @@ export default function App() {
 
   // Completions logic: Deduct fuel from tanks, register transaction, make sound alert
   const completeFuelingJob = (
-    dispenserId: number, 
-    volume: number, 
-    amount: number, 
+    dispenserId: number,
+    volume: number,
+    amount: number,
     fuelType: FuelType,
     paymentType?: 'Credit Card' | 'Debit Card' | 'Cash' | 'Fleet Card',
     trxId?: string,
@@ -3603,7 +3777,7 @@ export default function App() {
     const randomTrxId = trxId || `TRX-${Math.floor(200 + Math.random() * 800)}`;
     const now = new Date();
     const timeStr = dateTimeStr || `Hoy ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-    const randPayment: 'Credit Card' | 'Debit Card' | 'Cash' | 'Fleet Card' = 
+    const randPayment: 'Credit Card' | 'Debit Card' | 'Cash' | 'Fleet Card' =
       paymentType || (Math.random() > 0.6 ? 'Credit Card' : Math.random() > 0.4 ? 'Debit Card' : Math.random() > 0.2 ? 'Cash' : 'Fleet Card');
 
     const nozzleTrx: NozzleTransaction = {
@@ -3672,7 +3846,7 @@ export default function App() {
       dateTime: `Hoy ${timeStr}`,
       pumpName: `Cara ${dispenserId}`,
       volume: `${volume.toFixed(3)} Gal`,
-      amount: `$${amount.toFixed(2)}`,
+      amount: `${currencySymbol}${amount.toFixed(2)}`,
       paymentType: 'Hose Pend.',
       message: `Despacho completado en manguera ${fuelType === 'Regular Unleaded' ? 'Regular' : fuelType === 'Premium Unleaded' ? 'Super' : 'Diesel'}. Listo para procesar/comprobar.`,
     };
@@ -3687,96 +3861,96 @@ export default function App() {
     switch (activeTab) {
       case 'dashboard':
         return (
-          <div className="space-y-4" id="dashboard-tab-layout">
-              {!isApiOnline && (
-                <div className="flex items-center gap-3 bg-red-950/80 border border-red-600/60 rounded-xl px-4 py-3 shadow-lg animate-pulse">
-                  <AlertOctagon className="w-5 h-5 text-red-400 shrink-0" />
-                  <div>
-                    <p className="text-sm font-bold text-red-300">Sin conexión con el servidor API</p>
-                    <p className="text-xs text-red-400/80">Los datos mostrados pueden estar desactualizados. Verifique que el backend esté corriendo.</p>
-                  </div>
-                </div>
-              )}
-              {reconciliationRequired && (
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-amber-950/80 border border-amber-500/50 rounded-xl px-4 py-3 shadow-lg">
-                  <div>
-                    <p className="text-sm font-bold text-amber-200">Se requiere conciliación de datos</p>
-                    <p className="text-xs text-amber-100/70">La recuperación automática se pausó para evitar duplicar o alterar ventas históricas.</p>
-                  </div>
+          <div className="flex flex-col h-full bg-[#f4f6fb]" id="dashboard-tab-layout">
+            {!isApiOnline && (
+              <div className="flex items-center gap-3 bg-rose-50 border-b border-rose-200 px-4 py-2 text-rose-800 shrink-0">
+                <AlertOctagon className="w-4 h-4 text-rose-600 shrink-0" />
+                <p className="text-xs font-bold">
+                  Sin conexión con el servidor API. Los datos mostrados pueden estar desactualizados.
+                </p>
+              </div>
+            )}
+            {reconciliationRequired && (
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-amber-50 border-b border-amber-200 px-4 py-2 text-amber-900 shrink-0">
+                <p className="text-xs font-semibold">
+                  {isOperatorMode
+                    ? 'Hay ventas por revisar. Continúa operando con normalidad; un supervisor las verificará.'
+                    : 'Se requiere conciliación de datos. La recuperación automática se pausó.'}
+                </p>
+                {can('settings.view') && (
                   <button
                     onClick={() => setActiveTab('settings')}
-                    className="shrink-0 rounded-lg bg-amber-500 px-3 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400 cursor-pointer"
+                    className="shrink-0 rounded-lg bg-amber-500 px-3 py-1 text-xs font-bold text-slate-950 hover:bg-amber-400 cursor-pointer"
                   >
                     Revisar pendientes
                   </button>
-                </div>
-              )}
-              {(livePriceWarning || configuredPriceWarning) && (
-                <div className="flex items-center justify-between gap-3 bg-orange-950/80 border border-orange-500/40 rounded-xl px-4 py-3">
-                  <p className="text-xs text-orange-200">{livePriceWarning || configuredPriceWarning}</p>
+                )}
+              </div>
+            )}
+            {(livePriceWarning || configuredPriceWarning) && (
+              <div className="flex items-center justify-between gap-2 bg-orange-50 border-b border-orange-200 px-4 py-2 text-orange-900 shrink-0">
+                <p className="text-xs font-medium">{livePriceWarning || configuredPriceWarning}</p>
+                {can('settings.view') && (
                   <button
                     onClick={() => setActiveTab('settings')}
-                    className="shrink-0 text-xs font-bold text-orange-100 underline cursor-pointer"
+                    className="shrink-0 text-xs font-bold text-orange-800 underline cursor-pointer"
                   >
                     Confirmar unidad
                   </button>
+                )}
+              </div>
+            )}
+            {!isOperatorMode && (
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border-b border-slate-200 px-4 py-1.5 shrink-0">
+                <div className="flex items-center gap-2 text-xs text-slate-600 font-semibold">
+                  <Fuel className="w-3.5 h-3.5 text-blue-600" />
+                  <span>{dispensers.length} caras · Turno {shiftDetails.shiftId}</span>
                 </div>
-              )}
-              <div className="flex flex-col xl:flex-row items-start xl:items-center justify-between gap-3 bg-gradient-to-r from-slate-800 to-slate-900 rounded-2xl px-4 py-3 border border-slate-700/50 shadow-lg">
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-xl bg-blue-500/10 border border-blue-500/20">
-                    <Fuel className="w-4 h-4 text-blue-400" />
-                  </div>
-                  <div>
-                    <h2 className="text-sm font-extrabold text-white font-sans tracking-tight leading-none">Consola de Dispensadores</h2>
-                    <p className="text-[10px] text-slate-500 font-mono mt-0.5">{dispensers.length} caras activas · Turno {shiftDetails.shiftId}</p>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-stretch gap-2 w-full xl:w-auto">
-                  {can('pump.emergency_stop') && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {can('pump.emergency_stop_all') && (
                     <button
                       onClick={() => {
                         if (window.confirm('¿Confirmas la PARADA DE EMERGENCIA GENERAL? Esto detiene TODAS las caras de inmediato.')) {
                           handleEmergencyStopAllClick();
                         }
                       }}
-                      className="w-full sm:w-[108px] min-h-[50px] shrink-0 bg-gradient-to-b from-red-600 to-red-800 hover:from-red-500 hover:to-red-700 text-white font-sans font-bold text-[10px] py-1.5 px-2 rounded-xl flex sm:flex-col items-center justify-center gap-1.5 text-center cursor-pointer shadow-lg transition-all"
+                      className="inline-flex items-center gap-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] py-1 px-2.5 cursor-pointer transition-colors"
                       title="Detiene TODAS las caras de inmediato (PumpEmergencyStop, Pump=0)"
                     >
-                      <Power className="w-3 h-3 shrink-0" />
-                      <span className="leading-tight">Parada Emerg. Total</span>
+                      <Power className="w-3 h-3" />
+                      <span>Parada Total</span>
                     </button>
                   )}
                   {can('pump.block') && (
                     <button
                       onClick={() => setShowBlockAllConfirm(true)}
-                      className="w-full sm:w-[108px] min-h-[50px] shrink-0 bg-slate-700/80 hover:bg-amber-700/80 text-slate-300 hover:text-white font-sans font-semibold text-[10px] py-1.5 px-2 rounded-xl flex sm:flex-col items-center justify-center gap-1.5 text-center cursor-pointer shadow border border-slate-600/40 hover:border-amber-600/60 transition-all"
-                      title="Bloquea o desbloquea TODAS las caras (PumpLock/PumpUnlock por cada una)"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white hover:bg-amber-50 text-slate-700 font-bold text-[11px] py-1 px-2.5 cursor-pointer transition-colors"
+                      title="Bloquea o desbloquea TODAS las caras"
                     >
-                      <Lock className="w-3 h-3 text-amber-400 shrink-0" />
-                      <span className="leading-tight">{dispensers.length > 0 && dispensers.every(d => d.isBlocked) ? 'Desbloquear Todas' : 'Bloquear Todas'}</span>
+                      <Lock className="w-3 h-3 text-amber-600" />
+                      <span>{dispensers.length > 0 && dispensers.every(d => d.isBlocked) ? 'Desbloquear Todas' : 'Bloquear Todas'}</span>
                     </button>
                   )}
-                  <button
-                    onClick={() => setShowPumpCounters(true)}
-                    className="w-full sm:w-[108px] min-h-[50px] shrink-0 bg-slate-700/80 hover:bg-slate-600/80 text-slate-300 hover:text-white font-sans font-semibold text-[10px] py-1.5 px-2 rounded-xl flex sm:flex-col items-center justify-center gap-1.5 text-center cursor-pointer shadow border border-slate-600/40 transition-all"
-                    title="Ver los totalizadores electrónicos del PTS-2 por manguera, sin iniciar un cierre de turno"
-                  >
-                    <Gauge className="w-3 h-3 shrink-0" />
-                    <span className="leading-tight">Ver Contadores</span>
-                  </button>
+                  {can('pump.counters.view') && (
+                    <button
+                      onClick={() => setShowPumpCounters(true)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold text-[11px] py-1 px-2.5 cursor-pointer transition-colors"
+                      title="Ver totalizadores electrónicos del PTS-2"
+                    >
+                      <Gauge className="w-3 h-3" />
+                      <span>Contadores</span>
+                    </button>
+                  )}
                   {can('shift.close') && (
                     <button
                       onClick={openShiftCloseConfirm}
-                      className="w-full sm:w-[108px] min-h-[50px] shrink-0 bg-gradient-to-b from-rose-500 to-rose-700 hover:from-rose-400 hover:to-rose-600 text-white font-sans font-bold text-[10px] py-1.5 px-2 rounded-xl flex sm:flex-col items-center justify-center gap-1.5 text-center cursor-pointer shadow-lg transition-all"
-                      title="Cerrar el turno directamente desde el panel principal"
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-[11px] py-1 px-2.5 cursor-pointer transition-colors"
+                      title="Cerrar turno"
                     >
-                      <Lock className="w-3 h-3 shrink-0" />
-                      <span className="leading-tight">Cerrar Turno</span>
+                      <Lock className="w-3 h-3" />
+                      <span>Cerrar Turno</span>
                     </button>
                   )}
-
                   {isSimulating && (
                     <button
                       onClick={() => {
@@ -3791,165 +3965,216 @@ export default function App() {
                           } : n)
                         } : d));
                       }}
-                      className="bg-slate-700/80 hover:bg-slate-600/80 text-slate-300 hover:text-white font-semibold text-[11px] py-2 px-3.5 rounded-xl flex items-center gap-1.5 cursor-pointer shadow border border-slate-600/40 transition-all"
-                      title="Simular auto-llenado (solo en modo simulación)"
+                      className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold text-[11px] py-1 px-2.5 cursor-pointer transition-colors"
                     >
-                      <Fuel className="w-3.5 h-3.5 text-blue-400" />
+                      <Fuel className="w-3 h-3" />
                       <span>Demo Cara 3</span>
                     </button>
                   )}
                 </div>
               </div>
+            )}
 
-              {isShiftClosing && (
-                <div className="bg-gradient-to-r from-amber-500/15 via-amber-600/10 to-amber-500/5 border-2 border-amber-300 text-slate-800 rounded-xl p-4 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4 animate-pulse" id="shift-closure-waiting-banner">
-                  <div className="flex items-center gap-3">
-                    <span className="text-2xl animate-spin shrink-0" style={{ animationDuration: '4s', display: 'inline-block' }}>⏳</span>
-                    <div>
-                      <p className="font-sans font-extrabold text-xs uppercase tracking-wide text-amber-900 flex items-center gap-1.5">
-                        <span className="inline-block w-2.5 h-2.5 rounded-full bg-amber-600"></span>
-                        CIERRE DE TURNO EN ESPERA (MANGUERAS ACTIVAS)
-                      </p>
-                      <p className="text-xs text-slate-600 mt-1">
-                        Esperando que terminen las cargas en: <strong className="font-mono text-slate-900">{dispensers.filter(d => d.nozzles.some(n => n.status === 'Dispensing')).map(d => `Cara ${d.id}`).join(', ') || 'procesando...'}</strong>
-                      </p>
-                      <p className="text-[10px] text-slate-500">
-                        No se permiten nuevas pre-autorizaciones. Todas las caras se bloquearán automáticamente al finalizar los despachos en curso.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex gap-2 shrink-0">
-                    <button
-                      onClick={() => {
-                        setIsShiftClosing(false);
-                        setPendingMeters(null);
-                      }}
-                      className="bg-amber-600 hover:bg-amber-700 text-white font-sans font-bold text-[10px] uppercase px-3 py-1.5 rounded transition-all shadow-sm cursor-pointer"
-                    >
-                      Cancelar Cierre
-                    </button>
+            {isShiftClosing && (
+              <div className="bg-gradient-to-r from-amber-500/15 via-amber-600/10 to-amber-500/5 border-2 border-amber-300 text-slate-800 rounded-xl p-4 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4 animate-pulse" id="shift-closure-waiting-banner">
+                <div className="flex items-center gap-3">
+                  <span className="text-2xl animate-spin shrink-0" style={{ animationDuration: '4s', display: 'inline-block' }}>⏳</span>
+                  <div>
+                    <p className="font-sans font-extrabold text-xs uppercase tracking-wide text-amber-900 flex items-center gap-1.5">
+                      <span className="inline-block w-2.5 h-2.5 rounded-full bg-amber-600"></span>
+                      CIERRE DE TURNO EN ESPERA (MANGUERAS ACTIVAS)
+                    </p>
+                    <p className="text-xs text-slate-600 mt-1">
+                      Esperando que terminen las cargas en: <strong className="font-mono text-slate-900">{dispensers.filter(d => d.nozzles.some(n => n.status === 'Dispensing')).map(d => `Cara ${d.id}`).join(', ') || 'procesando...'}</strong>
+                    </p>
+                    <p className="text-[10px] text-slate-500">
+                      No se permiten nuevas pre-autorizaciones. Todas las caras se bloquearán automáticamente al finalizar los despachos en curso.
+                    </p>
                   </div>
                 </div>
-              )}
-
-              {shiftCloseError && (
-                <div className="bg-gradient-to-r from-red-500/15 via-red-600/10 to-red-500/5 border-2 border-red-300 text-slate-800 rounded-xl p-4 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4" id="shift-closure-error-banner">
-                  <div className="flex items-center gap-3">
-                    <span className="text-2xl shrink-0">⛔</span>
-                    <div>
-                      <p className="font-sans font-extrabold text-xs uppercase tracking-wide text-red-900 flex items-center gap-1.5">
-                        <span className="inline-block w-2.5 h-2.5 rounded-full bg-red-600"></span>
-                        NO SE PUDO CERRAR EL TURNO
-                      </p>
-                      <p className="text-xs text-slate-600 mt-1">{shiftCloseError}</p>
-                      <p className="text-[10px] text-slate-500">
-                        El turno sigue activo — corrige lo indicado (ej. despachos pendientes sin cobrar) e inténtalo de nuevo.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex gap-2 shrink-0">
-                    <button
-                      onClick={() => setShiftCloseError(null)}
-                      className="bg-red-600 hover:bg-red-700 text-white font-sans font-bold text-[10px] uppercase px-3 py-1.5 rounded transition-all shadow-sm cursor-pointer"
-                    >
-                      Entendido
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <PosDashboardView
-                dispensers={dispensers}
-                currencySymbol={currencySymbol}
-                unitMeasure={unitMeasure}
-                searchQuery={searchQuery}
-                activePrices={{
-                  'Regular Unleaded': prices.find(p => p.fuelType === 'Regular Unleaded')?.price || 4.19,
-                  'Premium Unleaded': prices.find(p => p.fuelType === 'Premium Unleaded')?.price || 4.69,
-                  'Diesel': prices.find(p => p.fuelType === 'Diesel')?.price || 4.49,
-                  'Kerosene': prices.find(p => p.fuelType === 'Kerosene')?.price || 3.89,
-                  'LPG': prices.find(p => p.fuelType === 'LPG')?.price || 3.50,
-                }}
-                onCollectSelected={(dispenserId, fuelType, trxIds) => {
-                  const disp = dispensers.find(d => d.id === dispenserId);
-                  const nozzle = disp?.nozzles.find(n => n.fuelType === fuelType);
-                  const idSet = new Set(trxIds);
-                  const lines: CheckoutLineDraft[] = (nozzle?.pendingTransactions || [])
-                    .filter(t => idSet.has(t.id))
-                    .map(t => ({
-                      trx_id: t.id,
-                      pump_id: dispenserId,
-                      pump_name: `Cara ${dispenserId}`,
-                      fuel_type: fuelType,
-                      volume: t.volume,
-                      amount: t.amount,
-                    }));
-                  if (lines.length > 0) {
-                    setFiscalCheckoutDraft({ lines });
-                    return;
-                  }
-                  handleProcessSelectedNozzleTrxs(dispenserId, fuelType, trxIds, 'Ticket');
-                }}
-                onCollectLines={(lines, onDone) => {
-                  if (lines.length > 0) {
-                    setFiscalCheckoutDraft({ lines, onDone });
-                  }
-                }}
-                onOpenFiscalDocuments={() => setShowFiscalDocuments(true)}
-                completedTransactions={transactions}
-                onPreAuthorize={handlePreAuthorizeClick}
-                preAuthAvailable={!systemSettings.autoAuthorizeOnNozzleUp}
-                onToggleBlock={can('pump.block') ? handleToggleBlockDispenser : undefined}
-              />
-
-              {isSimulating && (
-                <div className="my-6">
-                  <SimUniPumpPanel
-                    dispensers={dispensers}
-                    isSimulating={isSimulating}
-                    setIsSimulating={setIsSimulating}
-                    onToggleNozzleUp={handleToggleNozzleUp}
-                    nozzleUpStates={nozzleUpStates}
-                    triggerStates={triggerStates}
-                    onToggleTrigger={handleToggleTrigger}
-                    onResetAllSimulator={handleResetAllSimulator}
-                  />
-                </div>
-              )}
-
-              <div className="bg-gradient-to-r from-slate-800 to-slate-900 border border-slate-700/40 rounded-xl px-4 py-2.5 flex flex-wrap gap-x-5 gap-y-1.5 items-center justify-center shadow">
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-green-400 shadow-sm shadow-green-400/50 animate-pulse" />
-                  <span className="text-[10px] font-medium text-slate-400">Despachando</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                  <span className="text-[10px] font-medium text-slate-400">Listo / Armado</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-slate-500" />
-                  <span className="text-[10px] font-medium text-slate-400">Colgada / Inactiva</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-amber-400" />
-                  <span className="text-[10px] font-medium text-slate-400">Prepago Autorizado</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-rose-400 shadow-sm shadow-rose-400/50 animate-bounce" />
-                  <span className="text-[10px] font-medium text-rose-400 font-bold">Cobro Pendiente</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-red-500 shadow-sm shadow-red-500/50" />
-                  <span className="text-[10px] font-medium text-slate-400">Bloqueada / Cerrada</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-slate-700" />
-                  <span className="text-[10px] font-medium text-slate-400">Sin Señal / Offline</span>
+                <div className="flex gap-2 shrink-0">
+                  <button
+                    onClick={() => {
+                      setIsShiftClosing(false);
+                      setPendingMeters(null);
+                    }}
+                    className="bg-amber-600 hover:bg-amber-700 text-white font-sans font-bold text-[10px] uppercase px-3 py-1.5 rounded transition-all shadow-sm cursor-pointer"
+                  >
+                    Cancelar Cierre
+                  </button>
                 </div>
               </div>
+            )}
+
+            {shiftCloseError && (
+              <div className="bg-gradient-to-r from-red-500/15 via-red-600/10 to-red-500/5 border-2 border-red-300 text-slate-800 rounded-xl p-4 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4" id="shift-closure-error-banner">
+                <div className="flex items-center gap-3">
+                  <span className="text-2xl shrink-0">⛔</span>
+                  <div>
+                    <p className="font-sans font-extrabold text-xs uppercase tracking-wide text-red-900 flex items-center gap-1.5">
+                      <span className="inline-block w-2.5 h-2.5 rounded-full bg-red-600"></span>
+                      NO SE PUDO CERRAR EL TURNO
+                    </p>
+                    <p className="text-xs text-slate-600 mt-1">{shiftCloseError}</p>
+                    <p className="text-[10px] text-slate-500">
+                      El turno sigue activo — corrige lo indicado (ej. despachos pendientes sin cobrar) e inténtalo de nuevo.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex gap-2 shrink-0">
+                  <button
+                    onClick={() => setShiftCloseError(null)}
+                    className="bg-red-600 hover:bg-red-700 text-white font-sans font-bold text-[10px] uppercase px-3 py-1.5 rounded transition-all shadow-sm cursor-pointer"
+                  >
+                    Entendido
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <PosDashboardView
+              dispensers={dispensers}
+              currencySymbol={currencySymbol}
+              unitMeasure={unitMeasure}
+              searchQuery={searchQuery}
+              activePrices={{
+                'Regular Unleaded': prices.find(p => p.fuelType === 'Regular Unleaded')?.price || 4.19,
+                'Premium Unleaded': prices.find(p => p.fuelType === 'Premium Unleaded')?.price || 4.69,
+                'Diesel': prices.find(p => p.fuelType === 'Diesel')?.price || 4.49,
+                'Kerosene': prices.find(p => p.fuelType === 'Kerosene')?.price || 3.89,
+                'LPG': prices.find(p => p.fuelType === 'LPG')?.price || 3.50,
+              }}
+              onCollectSelected={(dispenserId, fuelType, trxIds) => {
+                const disp = dispensers.find(d => d.id === dispenserId);
+                const nozzle = disp?.nozzles.find(n => n.fuelType === fuelType);
+                const idSet = new Set(trxIds);
+                const lines: CheckoutLineDraft[] = (nozzle?.pendingTransactions || [])
+                  .filter(t => idSet.has(t.id))
+                  .map(t => ({
+                    trx_id: t.id,
+                    pump_id: dispenserId,
+                    pump_name: `Cara ${dispenserId}`,
+                    fuel_type: fuelType,
+                    volume: t.volume,
+                    amount: t.amount,
+                  }));
+                if (lines.length > 0) {
+                  setFiscalCheckoutDraft({ lines });
+                  return;
+                }
+                handleProcessSelectedNozzleTrxs(dispenserId, fuelType, trxIds, 'Ticket');
+              }}
+              onCollectLines={(lines, onDone, opts) => {
+                if (lines.length > 0) {
+                  setFiscalCheckoutDraft({
+                    lines,
+                    initialDocType: opts?.docType,
+                    initialPaymentMethod: opts?.paymentMethod,
+                    promotionLabel: opts?.promotionLabel,
+                    onDone,
+                  });
+                }
+              }}
+              onOpenFiscalDocuments={() => setShowFiscalDocuments(true)}
+              onToggleSidebar={!isOperatorMode ? () => setPosSidebarOpen(prev => !prev) : undefined}
+              completedTransactions={transactions}
+              onPreAuthorize={can('pump.preauth') ? handlePreAuthorizeClick : undefined}
+              preAuthAvailable={!systemSettings.autoAuthorizeOnNozzleUp}
+              onToggleBlock={can('pump.block') ? handleToggleBlockDispenser : undefined}
+              operatorMode={isOperatorMode}
+              canCollect={can('sales.collect')}
+              canViewHistory={can('sales.view_history')}
+              canIssueInvoice={can('sales.issue_invoice')}
+              canReprint={can('sales.reprint')}
+              onEmergencyStop={can('pump.emergency_stop') ? handleStopPump : undefined}
+              onQuickAuthorize={can('pump.preauth') ? handleQuickAuthorize : undefined}
+              onReprintLast={can('sales.reprint') && lastFiscalDoc ? handleReprintLastDoc : undefined}
+              lastReceiptLabel={lastFiscalDoc ? (lastFiscalDoc.consecutive || `#${lastFiscalDoc.id}`) : undefined}
+              isPts2Online={isPts2Online}
+              isSimulating={isSimulating}
+              autoAuthorizeMode={systemSettings.autoAuthorizeOnNozzleUp}
+              billingStatus={{
+                enabled: Boolean(billingConfig?.enabled && billingConfig?.has_api_key),
+                countryCode:
+                  billingConfig?.emitter_profile?.tenant?.country_code === 'PE' || billingConfig?.country_code === 'PE'
+                    ? 'PE'
+                    : 'CR',
+                esPrueba: Boolean(billingConfig?.es_prueba),
+              }}
+              billingConfig={billingConfig}
+              shiftId={shiftDetails.shiftId}
+              cashierName={currentUser?.name}
+              printStationId={getPrintStationId()}
+              canCloseShift={can('shift.close')}
+              onOpenShiftClose={openShiftCloseConfirm}
+              onLogout={handleLogout}
+              onOrderEmitted={async ({ lines, documentType, paymentLabel, fiscalDoc }) => {
+                setLastFiscalDoc(fiscalDoc);
+                const groups = new Map<
+                  string,
+                  {
+                    dispenserId: number;
+                    fuelType: FuelType;
+                    trxIds: string[];
+                    fallbackLines: Array<{ id: string; volume: number; amount: number }>;
+                  }
+                >();
+                for (const line of lines) {
+                  const key = `${line.pump_id}::${line.fuel_type}`;
+                  const g = groups.get(key) || {
+                    dispenserId: line.pump_id,
+                    fuelType: line.fuel_type,
+                    trxIds: [],
+                    fallbackLines: [],
+                  };
+                  g.trxIds.push(line.trx_id);
+                  g.fallbackLines.push({ id: line.trx_id, volume: line.volume, amount: line.amount });
+                  groups.set(key, g);
+                }
+                const clientName = fiscalDoc.receiver?.rznSocial || fiscalDoc.receiver?.name;
+                const clientRuc = fiscalDoc.receiver?.numDoc || fiscalDoc.receiver?.identification;
+                const docNumber = fiscalDoc.consecutive || fiscalDoc.fiscal_key || undefined;
+                const resolvedPaymentLabel = fiscalDoc.payment_label || paymentLabel;
+                const jobs: Promise<void>[] = [];
+                groups.forEach((g) => {
+                  jobs.push(
+                    processSelectedNozzleTrxsCore(
+                      g.dispenserId,
+                      g.fuelType,
+                      g.trxIds,
+                      documentType === '01' ? 'Factura' : 'Ticket',
+                      clientName,
+                      clientRuc,
+                      docNumber,
+                      resolvedPaymentLabel,
+                      g.fallbackLines,
+                    ).done
+                  );
+                });
+                await Promise.all(jobs);
+                refreshPendingFromDb();
+                if (shiftDetails.shiftId) reloadShiftTransactions(shiftDetails.shiftId);
+              }}
+              shiftSalesTotal={transactions.reduce((acc, t) => acc + t.amount, 0)}
+            />
+
+            {isSimulating && !isOperatorMode && (
+              <div className="my-4 px-4">
+                <SimUniPumpPanel
+                  dispensers={dispensers}
+                  isSimulating={isSimulating}
+                  setIsSimulating={setIsSimulating}
+                  onToggleNozzleUp={handleToggleNozzleUp}
+                  nozzleUpStates={nozzleUpStates}
+                  triggerStates={triggerStates}
+                  onToggleTrigger={handleToggleTrigger}
+                  onResetAllSimulator={handleResetAllSimulator}
+                />
+              </div>
+            )}
           </div>
         );
-        
+
       case 'priceConfig': {
         const enrichedPrices = prices
           .filter(p => tanks.some(t => t.fuelType === p.fuelType))
@@ -3968,6 +4193,7 @@ export default function App() {
         return (
           <Suspense fallback={<TabFallback />}>
             <PriceConfigTab
+              currencySymbol={currencySymbol}
               prices={enrichedPrices}
               scheduledPrices={filteredScheduledPrices}
               onUpdatePrice={handleUpdatePrice}
@@ -4039,7 +4265,7 @@ export default function App() {
                     </div>
                   </div>
                 </div>
-                
+
                 {/* Action block to quickly refill */}
                 <div className="flex flex-wrap gap-1.5 shrink-0 self-end md:self-center">
                   {tanks
@@ -4125,12 +4351,12 @@ export default function App() {
 
   if (!currentUser) {
     return (
-      <LoginScreen 
-        users={users} 
+      <LoginScreen
+        users={users}
         onLoginSuccess={(user) => {
           setCurrentUser(user);
           setActiveTab('dashboard');
-        }} 
+        }}
       />
     );
   }
@@ -4176,39 +4402,52 @@ export default function App() {
   const pendingAutoConsolidationInfo = getMinPendingTransactionTimeLeft();
 
   return (
-    <div className={`min-h-screen flex flex-col select-none scale-100 ${getThemeClasses()}`} id="main-terminal-app-frame">
-      
-      {/* Header element */}
-      <Header
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
-        searchQuery={searchQuery}
-        setSearchQuery={setSearchQuery}
-        currentUser={currentUser}
-        allUsers={users}
-        onLogout={handleLogout}
-        onQuickSwitchUser={handleQuickSwitchInitiate}
-        can={can}
-        alerts={alerts}
-      />
+    <div className={`min-h-screen flex flex-col lg:flex-row select-none scale-100 ${getThemeClasses()}`} id="main-terminal-app-frame">
 
-      {/* Primary Context Workspace container */}
-      <main className="flex-1 px-4 lg:px-6 py-6 overflow-y-auto w-full max-w-7xl mx-auto" id="terminal-workspace-window">
-        {renderTabContent()}
-      </main>
+      {/* Sidebar element (hidden 100% on dashboard for edge-to-edge Orba Caja layout; opens as drawer in 1 click) */}
+      {!(isOperatorMode && activeTab === 'dashboard') && (
+        <Sidebar
+          activeTab={activeTab}
+          setActiveTab={setActiveTab}
+          currentUser={currentUser}
+          allUsers={users}
+          onLogout={handleLogout}
+          onQuickSwitchUser={handleQuickSwitchInitiate}
+          can={can}
+          alerts={alerts}
+          hiddenDesktop={activeTab === 'dashboard'}
+          drawerOpen={posSidebarOpen}
+          onCloseDrawer={() => setPosSidebarOpen(false)}
+        />
+      )}
 
-      {/* Footer element */}
-      <Footer
-        shiftId={shiftDetails.shiftId}
-        shiftName={getShiftNameFromId(shiftDetails.shiftId, shiftBrackets)}
-        isSimulating={isSimulating}
-        setIsSimulating={setIsSimulating}
-        onManualSync={handleManualSync}
-        pendingAutoConsolidationInfo={pendingAutoConsolidationInfo}
-        autoConsolidateMinutes={systemSettings.autoConsolidateMinutes}
-        isApiOnline={isApiOnline}
-        isPts2Online={isPts2Online}
-      />
+      <div className="flex-1 flex flex-col min-w-0 min-h-screen">
+        {/* Primary Context Workspace container */}
+        <main
+          className={
+            activeTab === 'dashboard'
+              ? 'flex-1 p-0 overflow-hidden w-full bg-[#f4f6fb] flex flex-col'
+              : 'flex-1 px-4 lg:px-6 py-6 overflow-y-auto w-full max-w-7xl mx-auto'
+          }
+          id="terminal-workspace-window"
+        >
+          {renderTabContent()}
+        </main>
+
+        {/* Footer element */}
+        <Footer
+          shiftId={shiftDetails.shiftId}
+          shiftName={getShiftNameFromId(shiftDetails.shiftId, shiftBrackets)}
+          isSimulating={isSimulating}
+          setIsSimulating={setIsSimulating}
+          onManualSync={handleManualSync}
+          pendingAutoConsolidationInfo={pendingAutoConsolidationInfo}
+          autoConsolidateMinutes={systemSettings.autoConsolidateMinutes}
+          isApiOnline={isApiOnline}
+          isPts2Online={isPts2Online}
+          operatorMode={isOperatorMode}
+        />
+      </div>
 
       <QuickSwitchModal
         pendingSwitchUser={pendingSwitchUser}
@@ -4247,7 +4486,7 @@ export default function App() {
         const inferredCountry: 'CR' | 'PE' = (systemSettings.stationCountry || '').toLowerCase().includes('per') ? 'PE' : 'CR';
         const effectiveBillingConfig: BillingConfig = billingConfig || {
           enabled: false,
-          base_url: 'https://facturasbx.solucionesorba.com',
+          base_url: 'https://apifacturasbx.solucionesorba.com',
           api_key_masked: '',
           has_api_key: false,
           country_code: inferredCountry,
@@ -4257,8 +4496,8 @@ export default function App() {
           auto_emit: true,
           auto_print: true,
           emitter_profile: null,
-          sandbox_url: 'https://facturasbx.solucionesorba.com',
-          prod_url: 'https://platform.facturacionorba.com',
+          sandbox_url: 'https://apifacturasbx.solucionesorba.com',
+          prod_url: 'https://api.facturacionorba.com',
           fuel_mappings: [],
         };
         return (
@@ -4266,36 +4505,60 @@ export default function App() {
             open={Boolean(fiscalCheckoutDraft)}
             config={effectiveBillingConfig}
             lines={fiscalCheckoutDraft.lines}
+            initialDocType={fiscalCheckoutDraft.initialDocType}
+            initialPaymentMethod={fiscalCheckoutDraft.initialPaymentMethod}
+            promotionLabel={fiscalCheckoutDraft.promotionLabel}
             shiftId={shiftDetails.shiftId}
             cashierName={currentUser?.name}
             printStationId={getPrintStationId()}
             currencySymbol={currencySymbol}
             onClose={() => setFiscalCheckoutDraft(null)}
             onConfirmed={({ documentType, fiscalDoc }) => {
-              const groups = new Map<string, { dispenserId: number; fuelType: FuelType; trxIds: string[] }>();
+              setLastFiscalDoc(fiscalDoc);
+              const groups = new Map<
+                string,
+                {
+                  dispenserId: number;
+                  fuelType: FuelType;
+                  trxIds: string[];
+                  fallbackLines: Array<{ id: string; volume: number; amount: number }>;
+                }
+              >();
               for (const line of fiscalCheckoutDraft.lines) {
                 const key = `${line.pump_id}::${line.fuel_type}`;
                 const g = groups.get(key) || {
                   dispenserId: line.pump_id,
                   fuelType: line.fuel_type as FuelType,
                   trxIds: [],
+                  fallbackLines: [],
                 };
                 g.trxIds.push(line.trx_id);
+                g.fallbackLines.push({ id: line.trx_id, volume: line.volume, amount: line.amount });
                 groups.set(key, g);
               }
               const clientName = fiscalDoc.receiver?.rznSocial || fiscalDoc.receiver?.name;
               const clientRuc = fiscalDoc.receiver?.numDoc || fiscalDoc.receiver?.identification;
               const docNumber = fiscalDoc.consecutive || fiscalDoc.fiscal_key || undefined;
+              const resolvedPaymentLabel = fiscalDoc.payment_label || undefined;
+              const jobs: Promise<void>[] = [];
               groups.forEach((g) => {
-                handleProcessSelectedNozzleTrxs(
-                  g.dispenserId,
-                  g.fuelType,
-                  g.trxIds,
-                  documentType === '01' ? 'Factura' : 'Ticket',
-                  clientName,
-                  clientRuc,
-                  docNumber,
+                jobs.push(
+                  processSelectedNozzleTrxsCore(
+                    g.dispenserId,
+                    g.fuelType,
+                    g.trxIds,
+                    documentType === '01' ? 'Factura' : 'Ticket',
+                    clientName,
+                    clientRuc,
+                    docNumber,
+                    resolvedPaymentLabel,
+                    g.fallbackLines,
+                  ).done
                 );
+              });
+              void Promise.all(jobs).finally(() => {
+                refreshPendingFromDb();
+                if (shiftDetails.shiftId) reloadShiftTransactions(shiftDetails.shiftId);
               });
               fiscalCheckoutDraft.onDone?.();
             }}
@@ -4372,7 +4635,7 @@ export default function App() {
           const getModeLabel = () => {
             if (mode === 'Limit') {
               return limitType === 'Amount'
-                ? `Prepago $${valLimit?.toFixed(2)}`
+                ? `Prepago ${currencySymbol}${valLimit?.toFixed(2)}`
                 : `Prepago ${valLimit?.toFixed(2)} ${unitMeasure === 'Galones' ? 'Gal' : 'L'}`;
             }
             return 'Tanque Lleno';
@@ -4383,7 +4646,7 @@ export default function App() {
             dateTime: `Hoy ${timeStr}`,
             pumpName: `Cara ${pumpId} (${fuelType})`,
             volume: mode === 'Limit' && limitType === 'Volume' && valLimit ? `${valLimit.toFixed(3)} ${unitMeasure === 'Galones' ? 'Gal' : 'L'}` : '0.000 Gal',
-            amount: mode === 'Full' ? 'Tanque Lleno' : (mode === 'Limit' && limitType === 'Amount' && valLimit ? `$${valLimit.toFixed(2)}` : 'S/L'),
+            amount: mode === 'Full' ? 'Tanque Lleno' : (mode === 'Limit' && limitType === 'Amount' && valLimit ? `${currencySymbol}${valLimit.toFixed(2)}` : 'S/L'),
             paymentType: mode === 'Full' ? 'Postpago' : 'Pre-auth',
             message: `Cara ${pumpId}: ${getModeLabel()} enviado al PTS-2 — levante la manguera de ${fuelType} para surtir`,
             isCustomNote: true,
@@ -4396,6 +4659,7 @@ export default function App() {
 
       <PumpConfigWizard
         isOpen={isAddCaraModalOpen}
+        currencySymbol={currencySymbol}
         existingPumpIds={dispensers.map(d => d.id)}
         nextPumpId={Array.from({ length: MAX_DISPENSER_COUNT }, (_, index) => index + 1)
           .find(id => !dispensers.some(d => d.id === id)) ?? MAX_DISPENSER_COUNT}

@@ -79,6 +79,51 @@ def read_pump_counters(client: Any, db: Session, pump_id: int) -> dict[str, Any]
             errors.append(f"nozzle {nozzle}: {exc}")
             continue
 
+    source = "PumpGetTotals"
+    if not nozzles_out and unit is not None and hasattr(getattr(client, "pumps", None), "get_last_saved_totals"):
+        try:
+            saved = client.pumps.get_last_saved_totals(pump_id)
+            saved_nozzles = getattr(saved, "nozzles", None)
+            if saved_nozzles is None and isinstance(saved, dict):
+                saved_nozzles = saved.get("Nozzles") or saved.get("nozzles") or []
+            if saved_nozzles:
+                fallback_out: list[dict[str, Any]] = []
+                fb_vol = 0.0
+                fb_amt = 0.0
+                for item in saved_nozzles:
+                    n_num = int(
+                        getattr(item, "nozzle", None)
+                        if hasattr(item, "nozzle")
+                        else (item.get("Nozzle") or item.get("nozzle") or 0)
+                    )
+                    if n_num <= 0:
+                        continue
+                    raw_v = (
+                        getattr(item, "volume", 0)
+                        if hasattr(item, "volume")
+                        else item.get("Volume", item.get("volume", 0))
+                    )
+                    raw_a = (
+                        getattr(item, "amount", 0)
+                        if hasattr(item, "amount")
+                        else item.get("Amount", item.get("amount", 0))
+                    )
+                    v_liters = round(float(raw_v or 0) * factor(unit), 3)
+                    a_val = round(float(raw_a or 0), 3)
+                    fallback_out.append({"nozzle": n_num, "volume": v_liters, "amount": a_val})
+                    fb_vol += v_liters
+                    fb_amt += a_val
+                if fallback_out:
+                    nozzles_out = fallback_out
+                    total_volume = fb_vol
+                    total_amount = fb_amt
+                    source = "PumpGetLastSavedTotals"
+                    errors = [
+                        "Bomba sin respuesta en vivo (PumpGetTotals); mostrando últimos totalizadores guardados en el PTS-2."
+                    ]
+        except Exception as fb_exc:
+            errors.append(f"last_saved_totals: {fb_exc}")
+
     config = (
         db.query(PumpConfiguration)
         .filter(PumpConfiguration.pump_id == pump_id)
@@ -87,12 +132,12 @@ def read_pump_counters(client: Any, db: Session, pump_id: int) -> dict[str, Any]
     return {
         "pump_id": pump_id,
         "pump_name": (config.pump_name if config and config.pump_name else f"Cara {pump_id}"),
-        "volume": round(total_volume, 3) if unit and not errors else None,
+        "volume": round(total_volume, 3) if (unit is not None and nozzles_out) else None,
         "unit": "L" if unit else None,
         "amount": round(total_amount, 3),
         "nozzles": nozzles_out,
         "errors": errors or None,
-        "source": "PumpGetTotals",
+        "source": source,
     }
 
 

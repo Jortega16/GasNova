@@ -171,6 +171,7 @@ export interface PendingTransactionProcessParams {
   document_number?: string;
   payment_reference?: string;
   cashier_name?: string;
+  shift_id?: string;
 }
 
 
@@ -244,6 +245,7 @@ export interface BillingConfig {
   base_url: string;
   api_key_masked: string;
   has_api_key: boolean;
+  api_mode?: 'v2' | 'cnx';
   country_code: 'CR' | 'PE';
   es_prueba: boolean;
   default_serie: string;
@@ -310,7 +312,6 @@ export interface FiscalDocumentRecord {
 
 export interface EmitFiscalPayload {
   document_type: '01' | '03';
-  country_code?: 'CR' | 'PE';
   lines: Array<{
     trx_id?: string;
     pump_transaction_id?: number;

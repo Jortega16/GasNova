@@ -22,6 +22,7 @@ class SettingUpdate(BaseModel):
 DEFAULT_SETTINGS = {
     "unit_measure": "Litros",
     "currency_symbol": "$",
+    "currency_code": "USD",
     "station_country": "Guatemala",
     "station_city": "Ciudad de Guatemala",
     "station_canton": "",
@@ -44,6 +45,9 @@ DEFAULT_SETTINGS = {
 # Cambiar cualquiera de estas claves reconecta el cliente PTS-2 de inmediato,
 # sin necesidad de reiniciar el contenedor.
 PTS2_CONNECTION_KEYS = {"pts2_host", "pts2_auth_type", "pts2_username", "pts2_password"}
+
+CURRENCY_CODES_BY_SYMBOL = {"$": "USD", "₡": "CRC", "¢": "CRC", "S/": "PEN", "Q": "GTQ"}
+CURRENCY_SYMBOLS_BY_CODE = {"USD": "$", "CRC": "₡", "PEN": "S/", "GTQ": "Q"}
 
 
 def seed_settings_if_empty(db: Session) -> None:
@@ -80,11 +84,28 @@ def update_setting(key: str, update: SettingUpdate, request: Request, db: Sessio
             raise HTTPException(status_code=400, detail="auto_consolidate_minutes debe ser mayor que 0.")
 
     setting = db.query(SystemSetting).filter(SystemSetting.key == key).first()
+    value = update.value
+    if key == "currency_symbol":
+        symbol = value.strip()
+        code = CURRENCY_CODES_BY_SYMBOL.get(symbol)
+        if not code:
+            raise HTTPException(status_code=400, detail="Símbolo de moneda no soportado. Use $, ₡, S/ o Q.")
+        value = CURRENCY_SYMBOLS_BY_CODE[code]
+        for setting_key, setting_value in (
+            ("currency_code", code),
+            ("orba_currency", code),
+        ):
+            synced = db.query(SystemSetting).filter(SystemSetting.key == setting_key).first()
+            if synced:
+                synced.value = setting_value
+            else:
+                db.add(SystemSetting(key=setting_key, value=setting_value))
+
     if not setting:
-        setting = SystemSetting(key=key, value=update.value)
+        setting = SystemSetting(key=key, value=value)
         db.add(setting)
     else:
-        setting.value = update.value
+        setting.value = value
     db.commit()
     db.refresh(setting)
 

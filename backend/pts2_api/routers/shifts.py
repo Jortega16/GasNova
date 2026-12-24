@@ -406,6 +406,8 @@ def list_shift_transactions(shift_id: str, db: Session = Depends(get_db)) -> Com
             "fuelType": fuel_type,
             "fuel_type": fuel_type,
             "paymentType": t.payment_type or "Cash",
+            "shift_id": t.shift_id or shift_id,
+            "shiftId": t.shift_id or shift_id,
         })
 
     return CommandResponse(data=serialized)

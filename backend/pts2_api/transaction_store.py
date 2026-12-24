@@ -63,6 +63,7 @@ def serialize_completed_transaction(transaction: PumpTransaction) -> dict[str, A
         "payment_reference": transaction.payment_reference,
         "cashier_name": transaction.cashier_name,
         "source_pending_trx_id": transaction.source_pending_trx_id,
+        "fiscal_document_id": transaction.fiscal_document_id,
         "station_code": transaction.station_code,
         "pos_terminal_code": transaction.pos_terminal_code,
     }
@@ -205,15 +206,50 @@ def complete_pending_transaction(
     document_number: str | None = None,
     payment_reference: str | None = None,
     cashier_name: str | None = None,
+    shift_id: str | None = None,
+    fiscal_document_id: int | None = None,
+    allow_review: bool = True,
 ) -> tuple[PumpTransaction, bool]:
     pending = db.query(PendingTransaction).filter(
         PendingTransaction.pump_id == pump_id,
         PendingTransaction.trx_id == trx_id,
     ).first()
     if pending is None:
+        existing_by_source = db.query(PumpTransaction).filter(
+            PumpTransaction.source_pending_trx_id == trx_id,
+        ).first()
+        if existing_by_source:
+            changed = False
+            if payment_type and not existing_by_source.payment_type:
+                existing_by_source.payment_type = payment_type
+                existing_by_source.status = f"{status} ({payment_type})"
+                changed = True
+            if document_type and not existing_by_source.document_type:
+                existing_by_source.document_type = document_type
+                changed = True
+            if document_number and not existing_by_source.document_number:
+                existing_by_source.document_number = document_number
+                changed = True
+            if payment_reference and not existing_by_source.payment_reference:
+                existing_by_source.payment_reference = payment_reference
+                changed = True
+            if cashier_name and not existing_by_source.cashier_name:
+                existing_by_source.cashier_name = cashier_name
+                changed = True
+            if fiscal_document_id is not None and existing_by_source.fiscal_document_id is None:
+                existing_by_source.fiscal_document_id = fiscal_document_id
+                changed = True
+            resolved_shift = shift_id or get_active_shift_id(db)
+            if not existing_by_source.shift_id and resolved_shift:
+                existing_by_source.shift_id = resolved_shift
+                changed = True
+            if changed:
+                db.commit()
+                db.refresh(existing_by_source)
+            return existing_by_source, False
         raise LookupError("No se encontró la transacción pendiente")
 
-    if pending.sale_key and pending.status == "Review":
+    if not allow_review and pending.sale_key and pending.status == "Review":
         raise ValueError("La venta requiere revisión de turno y pago antes de procesar")
 
     transaction_id = normalize_transaction_id(pending.pts_transaction_id if pending.sale_key else pending.trx_id, fallback=pending.id)
@@ -221,8 +257,24 @@ def complete_pending_transaction(
         PumpTransaction.source_pending_trx_id == trx_id,
     ).first()
     if existing_by_source:
+        changed = False
+        if fiscal_document_id is not None and existing_by_source.fiscal_document_id is None:
+            existing_by_source.fiscal_document_id = fiscal_document_id
+            changed = True
+        if document_number and not existing_by_source.document_number:
+            existing_by_source.document_number = document_number
+            changed = True
+        if document_type and not existing_by_source.document_type:
+            existing_by_source.document_type = document_type
+            changed = True
+        resolved_shift = shift_id or pending.shift_id or get_active_shift_id(db)
+        if not existing_by_source.shift_id and resolved_shift:
+            existing_by_source.shift_id = resolved_shift
+            changed = True
         db.delete(pending)
         db.commit()
+        if changed:
+            db.refresh(existing_by_source)
         return existing_by_source, False
 
     existing_completed = db.query(PumpTransaction).filter(
@@ -264,13 +316,14 @@ def complete_pending_transaction(
         start_time=pending.started_at,
         end_time=pending.completed_at,
         status=f"{status} ({payment_type})",
-        shift_id=pending.shift_id if pending.sale_key else (pending.shift_id or get_active_shift_id(db)),
+        shift_id=shift_id or pending.shift_id or get_active_shift_id(db),
         payment_type=payment_type,
         document_type=document_type,
         document_number=document_number,
         payment_reference=payment_reference,
         cashier_name=cashier_name,
         source_pending_trx_id=pending.trx_id,
+        fiscal_document_id=fiscal_document_id,
         station_code=pending.station_code,
         pos_terminal_code=pending.pos_terminal_code,
         raw_payload=pending.raw_payload,
@@ -279,6 +332,22 @@ def complete_pending_transaction(
     db.delete(pending)
     db.commit()
     db.refresh(transaction)
+
+    # La factura puede haberse emitido mientras el despacho seguía en la cola
+    # pendiente. Reconciliar aquí por trx_id completa la trazabilidad sin
+    # volver a emitir ni depender del orden de dos requests del POS.
+    if fiscal_document_id is None:
+        from .models import FiscalDocument
+        for fiscal_doc in db.query(FiscalDocument).all():
+            source_ids = fiscal_doc.source_trx_ids or []
+            if trx_id in source_ids:
+                transaction.fiscal_document_id = fiscal_doc.id
+                if fiscal_doc.consecutive or fiscal_doc.fiscal_key:
+                    transaction.document_number = fiscal_doc.consecutive or fiscal_doc.fiscal_key
+                    transaction.document_type = "Factura" if fiscal_doc.document_type == "01" else "Ticket"
+                break
+        db.commit()
+        db.refresh(transaction)
     return transaction, True
 
 

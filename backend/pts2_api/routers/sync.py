@@ -184,4 +184,23 @@ def sync_pump_transactions(
     client=Depends(get_pts2_client),
 ) -> CommandResponse:
     from fastapi import HTTPException
-    raise HTTPException(409, "Use /sync/reconciliation/preview y aplique una selección revisada; la recuperación automática fue deshabilitada.")
+    from .reconciliation import get_reconciliation_config, run_automatic_reconciliation_cycle
+
+    cfg = get_reconciliation_config(db)
+    if cfg["mode"] == "manual":
+        raise HTTPException(
+            409,
+            "La conciliación está en modo manual. Use /sync/reconciliation/preview o cambie el modo en Ajustes → Datos.",
+        )
+
+    summary = run_automatic_reconciliation_cycle(db, client, force=True, actor_name="auto-sync")
+    return CommandResponse(
+        data={
+            "retrieved_from_pts": summary.get("total_proposals", 0),
+            "inserted": 0,
+            "pending_inserted": summary.get("applied", 0),
+            "sync_source": "auto_reconciliation",
+            "reconciliation_summary": summary,
+            "error": summary.get("error"),
+        }
+    )

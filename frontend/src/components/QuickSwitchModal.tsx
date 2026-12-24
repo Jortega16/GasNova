@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { Delete } from "lucide-react";
 import type { UserProfile } from "../types";
 import { api } from "../api";
+import { setAuthSession } from "../auth";
 
 interface QuickSwitchModalProps {
   pendingSwitchUser: UserProfile | null;
@@ -37,7 +38,32 @@ export default function QuickSwitchModal({
 
     const res = await api.verifyUserPin(pendingSwitchUser.username, pin);
     if (res.ok && res.data) {
-      onSwitchSuccess(pendingSwitchUser);
+      const session = res.data as {
+        token?: string;
+        id?: string;
+        name?: string;
+        username?: string;
+        role?: string;
+        avatar?: string;
+      };
+      const switchedUser: UserProfile = {
+        ...pendingSwitchUser,
+        id: session.id || pendingSwitchUser.id,
+        name: session.name || pendingSwitchUser.name,
+        username: session.username || pendingSwitchUser.username,
+        role: (session.role as UserProfile["role"]) || pendingSwitchUser.role,
+        avatar: session.avatar || pendingSwitchUser.avatar,
+      };
+      if (session.token) {
+        setAuthSession(session.token, {
+          id: switchedUser.id,
+          name: switchedUser.name,
+          username: switchedUser.username,
+          role: switchedUser.role,
+          avatar: switchedUser.avatar,
+        });
+      }
+      onSwitchSuccess(switchedUser);
     } else if (!res.ok && (!res.error || !res.error.startsWith("API error"))) {
       if (pendingSwitchUser.pin === pin) {
         onSwitchSuccess(pendingSwitchUser);
@@ -147,9 +173,8 @@ export default function QuickSwitchModal({
           </button>
         </div>
 
-        <p className="text-[10px] text-center font-mono text-slate-400">
-          Demo: Clave para {pendingSwitchUser.name} es{" "}
-          <strong className="text-[#355e9e]">{pendingSwitchUser.pin}</strong>
+        <p className="text-[10px] text-center text-slate-400">
+          El relevo quedará registrado con la identidad del usuario seleccionado.
         </p>
       </div>
     </div>

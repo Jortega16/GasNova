@@ -203,6 +203,17 @@ def test_pump_status_endpoint():
     assert response.json()["data"] == {"Pump": 1, "Status": "PumpIdleStatus"}
 
 
+def test_register_transaction_is_idempotent_for_same_pump_transaction_number():
+    client = make_test_client(FakeClient())
+    payload = {"transaction_id": 77, "nozzle": 1, "volume": 10, "amount": 100, "payment_type": "Cash"}
+    first = client.post("/pumps/1/transactions", json=payload)
+    second = client.post("/pumps/1/transactions", json=payload)
+    assert first.status_code == second.status_code == 200
+    assert first.json()["data"]["created"] is True
+    assert second.json()["data"]["created"] is False
+    assert first.json()["data"]["id"] == second.json()["data"]["id"]
+
+
 def test_status_all_populates_live_price_cache():
     live_state.clear()
     fake = FakeClient()
@@ -423,3 +434,34 @@ def test_pump_counters_sums_nozzle_totals_via_pump_get_totals():
         ("get_totals", 1, 5, None),
         ("get_totals", 1, 6, None),
     ]
+
+
+def test_pump_counters_falls_back_to_last_saved_totals_when_pump_offline():
+    """Si PumpGetTotals falla (p. ej. PUMP_OFFLINE), usar PumpGetLastSavedTotals."""
+    fake = FakeClient()
+
+    def offline_get_totals(pump_id, nozzle=None, fuel_grade_id=None):
+        raise RuntimeError("JSONPTS_ERROR_PUMP_OFFLINE")
+
+    def fake_last_saved_totals(pump_id):
+        return {
+            "Pump": pump_id,
+            "Nozzles": [
+                {"Nozzle": 1, "Volume": 12.5, "Amount": 100.0},
+                {"Nozzle": 2, "Volume": 24.4, "Amount": 2611.17},
+            ],
+        }
+
+    fake.pumps.get_totals = offline_get_totals
+    fake.pumps.get_last_saved_totals = fake_last_saved_totals
+
+    client = make_test_client(fake)
+    response = client.get("/pumps/1/counters")
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["source"] == "PumpGetLastSavedTotals"
+    assert data["total_volume"] == 36.9
+    assert data["total_amount"] == 2711.17
+    assert len(data["nozzles"]) == 2
+    assert data["nozzles"][1] == {"nozzle": 2, "volume": 24.4, "amount": 2611.17}
+    assert data["errors"] and "PumpGetLastSavedTotals" in data["errors"][0] or "guardados" in data["errors"][0]

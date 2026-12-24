@@ -76,7 +76,7 @@ def test_start_dispensing_returns_ok(client):
     assert response.json()["data"]["pump_id"] == 1
 
 
-def test_local_pump_configuration_supports_up_to_25_pumps(client):
+def test_local_pump_configuration_supports_up_to_50_pumps(client):
     pumps = [
         {
             "pumpId": pump_id,
@@ -91,16 +91,16 @@ def test_local_pump_configuration_supports_up_to_25_pumps(client):
                 }
             ],
         }
-        for pump_id in range(1, 26)
+        for pump_id in range(1, 51)
     ]
 
     stored = client.put("/pumps/local-configuration", json={"pumps": pumps})
     assert stored.status_code == 200
-    assert len(stored.json()["data"]) == 25
+    assert len(stored.json()["data"]) == 50
 
     overflow = client.put(
         "/pumps/local-configuration",
-        json={"pumps": pumps + [{**pumps[-1], "pumpId": 26}]},
+        json={"pumps": pumps + [{**pumps[-1], "pumpId": 51}]},
     )
     assert overflow.status_code == 422
 
@@ -188,6 +188,71 @@ def test_processing_missing_pending_transaction_returns_404(client):
     response = client.post("/pumps/1/pending-transactions/TRX-404/process", json={})
 
     assert response.status_code == 404
+
+
+def test_processing_review_pending_transaction_moves_to_active_shift_history(client):
+    from pts2_api.ingestion import ingest
+    from pts2_api.models import Shift
+
+    db = TestingSessionLocal()
+    try:
+        active_shift = db.query(Shift).filter(Shift.status == "Active").first()
+        assert active_shift is not None
+        active_shift_id = active_shift.shift_id
+
+        event = ingest(
+            db,
+            "PTS-TEST",
+            {
+                "Type": "UploadPumpTransaction",
+                "Data": {
+                    "Pump": 1,
+                    "Nozzle": 1,
+                    "Transaction": 555,
+                    "DateTime": "2026-12-24T08:00:00",
+                    "Volume": 12.5,
+                    "Amount": 6250.0,
+                    "Price": 500.0,
+                },
+            },
+            source="reconciliation",
+        )
+        assert event.status == "Persisted"
+        pending = db.query(PendingTransaction).filter_by(sale_key=event.sale_key).one()
+        assert pending.status == "Review"
+        assert pending.shift_id is None
+        trx_id = pending.trx_id
+    finally:
+        db.close()
+
+    res = client.post(
+        f"/pumps/1/pending-transactions/{trx_id}/process",
+        json={"payment_type": "Efectivo", "status": "Completed", "document_type": "Ticket"},
+    )
+    assert res.status_code == 200, res.text
+    tx = res.json()["data"]
+    assert tx["created"] is True
+    assert tx["shift_id"] == active_shift_id
+    assert tx["source_pending_trx_id"] == trx_id
+    assert tx["payment_type"] == "Efectivo"
+
+    assert client.get("/pumps/pending-transactions").json()["data"] == []
+
+    # Idempotente si el POS vuelve a llamar /process sobre la misma transacción ya movida
+    retry = client.post(
+        f"/pumps/1/pending-transactions/{trx_id}/process",
+        json={"payment_type": "Efectivo", "status": "Completed", "document_type": "Ticket"},
+    )
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["data"]["created"] is False
+
+    history_res = client.get(f"/shifts/{active_shift_id}/transactions")
+    assert history_res.status_code == 200, history_res.text
+    rows = history_res.json()["data"]
+    matched = [row for row in rows if row["id"] == trx_id]
+    assert len(matched) == 1
+    assert matched[0]["shift_id"] == active_shift_id
+    assert matched[0]["shiftId"] == active_shift_id
 
 
 def test_late_pending_write_does_not_recreate_completed_transaction(client):

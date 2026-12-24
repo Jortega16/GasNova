@@ -146,7 +146,7 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
           </div>
 
           <div className="text-[10px] text-slate-400 font-mono text-left pt-6 mt-6 border-t border-white/5">
-            Estación de Ventas #109 | Terminal IP: 192.168.1.140<br />
+            Terminal: {typeof window !== 'undefined' ? window.location.host : 'Local'}<br />
             Estado de Enlace Segurizado: OK
           </div>
         </div>

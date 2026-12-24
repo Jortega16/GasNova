@@ -16,6 +16,7 @@ export interface ReceiptData {
   clientName?: string;
   clientRuc?: string;
   dateTime?: string;
+  currencySymbol?: string;
 }
 
 const FUEL_LABELS: Record<string, string> = {
@@ -41,6 +42,7 @@ export function printReceiptWindow(r: ReceiptData): void {
     : "BOLETA DE VENTA";
   const stName = r.stationName || "GASNOVA OUTLET";
   const stRuc = r.stationRuc || "20459871402";
+  const currencySymbol = r.currencySymbol || "$";
 
   const html = `<!DOCTYPE html>
 <html lang="es">
@@ -91,9 +93,9 @@ export function printReceiptWindow(r: ReceiptData): void {
   <div class="block mb">${fuelLabel}</div>
   <div class="divider"></div>
   <div class="row"><span>GALONES:</span><span>${r.volumeGal.toFixed(3)} Gal</span></div>
-  <div class="row"><span>PRECIO/GAL:</span><span>$${r.unitPrice.toFixed(3)}</span></div>
+  <div class="row"><span>PRECIO/GAL:</span><span>${currencySymbol}${r.unitPrice.toFixed(3)}</span></div>
   <div class="divider"></div>
-  <div class="row total-row mt mb"><span>TOTAL:</span><span>$${r.totalAmount.toFixed(2)}</span></div>
+  <div class="row total-row mt mb"><span>TOTAL:</span><span>${currencySymbol}${r.totalAmount.toFixed(2)}</span></div>
   <div class="row"><span>FORMA PAGO:</span><span>${r.paymentType}</span></div>
   <div class="divider-solid mt mb"></div>
   <div class="center mb">¡Gracias por su preferencia!</div>

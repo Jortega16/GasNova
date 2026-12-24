@@ -9,6 +9,7 @@ import { Sparkles, Edit2, Trash2, Calendar, Clock, Plus, HelpCircle, Check, Arro
 import { api } from '../api';
 
 interface PriceConfigTabProps {
+  currencySymbol?: string;
   prices: PriceConfig[];
   scheduledPrices: ScheduledPrice[];
   onUpdatePrice: (fuelType: FuelType, newPrice: number) => void | Promise<void>;
@@ -30,6 +31,7 @@ const displayFuelName = (p: PriceConfig): string =>
   (p.name && p.name.trim()) || fuelTypeTranslations[p.fuelType] || p.fuelType;
 
 export default function PriceConfigTab({
+  currencySymbol = '$',
   prices,
   scheduledPrices,
   onUpdatePrice,
@@ -325,7 +327,7 @@ export default function PriceConfigTab({
               <thead>
                 <tr className="bg-slate-100 text-xs text-[#191c1e] font-sans font-bold border-b border-neutral-300 uppercase tracking-wider">
                   <th className="px-6 py-3">Tipo de Combustible</th>
-                  <th className="px-6 py-3 text-right">Precio Actual ($/Gal)</th>
+                  <th className="px-6 py-3 text-right">Precio Actual ({currencySymbol}/unidad)</th>
                   <th className="px-6 py-3">Última Actualización</th>
                   <th className="px-6 py-3 text-center">Acciones</th>
                 </tr>
@@ -356,7 +358,7 @@ export default function PriceConfigTab({
                     <td className="px-6 py-4 text-right font-mono text-base font-bold text-slate-900">
                       {editingType === p.fuelType ? (
                         <div className="flex items-center justify-end gap-1.5">
-                          <span className="text-sm font-normal text-slate-400">$</span>
+                          <span className="text-sm font-normal text-slate-400">{currencySymbol}</span>
                           <input
                             type="text"
                             value={editPriceVal}
@@ -367,7 +369,7 @@ export default function PriceConfigTab({
                           />
                         </div>
                       ) : (
-                        <span>${p.price.toFixed(2)}</span>
+                        <span>{currencySymbol}{p.price.toFixed(2)}</span>
                       )}
                     </td>
 
@@ -440,7 +442,7 @@ export default function PriceConfigTab({
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase mb-1 font-sans">Precio Nuevo ($/G)</label>
+                <label className="block text-xs font-bold text-slate-700 uppercase mb-1 font-sans">Precio Nuevo ({currencySymbol}/unidad)</label>
                 <input
                   type="number"
                   step="0.01"
@@ -523,7 +525,7 @@ export default function PriceConfigTab({
                         {sp.dateTime}
                       </td>
                       <td className="px-6 py-3 text-slate-800 font-semibold">{fuelTypeTranslations[sp.fuelType] || sp.fuelType}</td>
-                      <td className="px-6 py-3 text-right font-mono font-bold text-slate-900">${sp.newPrice.toFixed(2)}</td>
+                      <td className="px-6 py-3 text-right font-mono font-bold text-slate-900">{currencySymbol}{sp.newPrice.toFixed(2)}</td>
                       <td className="px-6 py-3 text-center">
                         <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
                           sp.status === 'Pending' ? 'bg-amber-100 text-amber-800' :
@@ -611,7 +613,7 @@ export default function PriceConfigTab({
                           ))}
                         </select>
                         <div className="relative">
-                          <span className="absolute left-2 top-1.5 text-slate-400 text-[10px]">$</span>
+                          <span className="absolute left-2 top-1.5 text-slate-400 text-[10px]">{currencySymbol}</span>
                           <input
                             type="number"
                             step="0.01"
@@ -727,7 +729,7 @@ export default function PriceConfigTab({
                 Nuevo Precio por Galón
               </label>
               <div className="relative">
-                <span className="absolute left-3 top-2.5 text-slate-400 font-mono text-xs">$</span>
+                <span className="absolute left-3 top-2.5 text-slate-400 font-mono text-xs">{currencySymbol}</span>
                 <input
                   type="number"
                   step="0.01"

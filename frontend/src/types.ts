@@ -101,6 +101,7 @@ export interface Transaction {
   amount: number; // in USD
   fuelType: FuelType;
   paymentType: string;
+  shiftId?: string;
 }
 
 export interface ShiftAlert {

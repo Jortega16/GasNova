@@ -198,7 +198,7 @@ export default function ShiftReportTab({
             <div className="pt-2">
               <span className="text-xs text-slate-500 uppercase font-sans font-medium">Ingresos Totales:</span>
               <p className="text-3xl font-mono font-bold text-slate-900 mt-1">
-                ${totalRevenue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {currencySymbol}{totalRevenue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </p>
             </div>
 
@@ -210,7 +210,7 @@ export default function ShiftReportTab({
                 <div className="flex justify-between text-xs font-sans pb-1">
                   <span className="font-semibold text-slate-700">Regular</span>
                   <span className="font-mono text-slate-600">
-                    {regularVol.toFixed(3)} Gal (${regularAmt.toFixed(2)})
+                    {regularVol.toFixed(3)} Gal ({currencySymbol}{regularAmt.toFixed(2)})
                   </span>
                 </div>
                 <div className="w-full bg-slate-100 h-6 rounded overflow-hidden flex relative items-center">
@@ -226,7 +226,7 @@ export default function ShiftReportTab({
                 <div className="flex justify-between text-xs font-sans pb-1">
                   <span className="font-semibold text-slate-700">Premium</span>
                   <span className="font-mono text-slate-600">
-                    {premiumVol.toFixed(3)} Gal (${premiumAmt.toFixed(2)})
+                    {premiumVol.toFixed(3)} Gal ({currencySymbol}{premiumAmt.toFixed(2)})
                   </span>
                 </div>
                 <div className="w-full bg-slate-100 h-6 rounded overflow-hidden flex relative items-center">
@@ -242,7 +242,7 @@ export default function ShiftReportTab({
                 <div className="flex justify-between text-xs font-sans pb-1">
                   <span className="font-semibold text-slate-700">Diesel</span>
                   <span className="font-mono text-slate-600">
-                    {dieselVol.toFixed(3)} Gal (${dieselAmt.toFixed(2)})
+                    {dieselVol.toFixed(3)} Gal ({currencySymbol}{dieselAmt.toFixed(2)})
                   </span>
                 </div>
                 <div className="w-full bg-slate-100 h-6 rounded overflow-hidden flex relative items-center">
@@ -265,7 +265,7 @@ export default function ShiftReportTab({
             <div className="pt-2">
               <span className="text-xs text-slate-500 uppercase font-sans font-medium">Total de Pagos:</span>
               <p className="text-3xl font-mono font-bold text-slate-900 mt-1">
-                ${totalRevenue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {currencySymbol}{totalRevenue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </p>
             </div>
 
@@ -287,7 +287,7 @@ export default function ShiftReportTab({
                   <div className="w-3.5 h-3.5 bg-[#355e9e] rounded" />
                   <div className="flex-1 flex justify-between">
                     <span className="text-slate-600">Tarjeta (Card):</span>
-                    <span className="font-mono font-bold text-slate-800">${cardAmt.toFixed(2)} ({cardPercent}%)</span>
+                    <span className="font-mono font-bold text-slate-800">{currencySymbol}{cardAmt.toFixed(2)} ({cardPercent}%)</span>
                   </div>
                 </div>
 
@@ -295,7 +295,7 @@ export default function ShiftReportTab({
                   <div className="w-3.5 h-3.5 bg-[#f5ac00] rounded" />
                   <div className="flex-1 flex justify-between">
                     <span className="text-slate-600">Efectivo (Cash):</span>
-                    <span className="font-mono font-bold text-slate-800">${cashAmt.toFixed(2)} ({cashPercent}%)</span>
+                    <span className="font-mono font-bold text-slate-800">{currencySymbol}{cashAmt.toFixed(2)} ({cashPercent}%)</span>
                   </div>
                 </div>
 
@@ -496,17 +496,17 @@ export default function ShiftReportTab({
               {/* Revenue list */}
               <div className="space-y-1.5 py-1.5 border-b border-dashed border-neutral-300">
                 <p className="font-bold text-slate-900 pb-1">VENTAS POR GRADO:</p>
-                <p>Regular: <span className="float-right">{regularVol.toFixed(3)} Gal (${regularAmt.toFixed(2)})</span></p>
-                <p>Premium: <span className="float-right">{premiumVol.toFixed(3)} Gal (${premiumAmt.toFixed(2)})</span></p>
-                <p>Diesel: <span className="float-right">{dieselVol.toFixed(3)} Gal (${dieselAmt.toFixed(2)})</span></p>
+                <p>Regular: <span className="float-right">{regularVol.toFixed(3)} Gal ({currencySymbol}{regularAmt.toFixed(2)})</span></p>
+                <p>Premium: <span className="float-right">{premiumVol.toFixed(3)} Gal ({currencySymbol}{premiumAmt.toFixed(2)})</span></p>
+                <p>Diesel: <span className="float-right">{dieselVol.toFixed(3)} Gal ({currencySymbol}{dieselAmt.toFixed(2)})</span></p>
               </div>
 
               {/* Payments summary */}
               <div className="space-y-1.5 py-1.5 border-b border-dashed border-neutral-300">
                 <p className="font-bold text-slate-900 pb-1">MÉTODOS DE PAGO:</p>
-                <p>Pago Tarjeta ({cardPercent}%): <span className="float-right">${cardAmt.toFixed(2)}</span></p>
-                <p>Pago Efectivo ({cashPercent}%): <span className="float-right">${cashAmt.toFixed(2)}</span></p>
-                <p className="text-sm font-bold text-slate-900 pt-1 border-t border-neutral-200">TOTAL RECAUDADO: <span className="float-right">${totalRevenue.toFixed(2)}</span></p>
+                <p>Pago Tarjeta ({cardPercent}%): <span className="float-right">{currencySymbol}{cardAmt.toFixed(2)}</span></p>
+                <p>Pago Efectivo ({cashPercent}%): <span className="float-right">{currencySymbol}{cashAmt.toFixed(2)}</span></p>
+                <p className="text-sm font-bold text-slate-900 pt-1 border-t border-neutral-200">TOTAL RECAUDADO: <span className="float-right">{currencySymbol}{totalRevenue.toFixed(2)}</span></p>
               </div>
 
               {/* Manual readings audit results */}

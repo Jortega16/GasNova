@@ -40,7 +40,7 @@ router = APIRouter(prefix="/pumps", tags=["pumps"])
 
 # Número de bombas a consultar (se puede configurar en settings más adelante)
 _DEFAULT_PUMP_COUNT = 25
-_MAX_DISPENSER_COUNT = 25
+_MAX_DISPENSER_COUNT = 50
 
 # Serializa capture_pending_transaction_from_pts() por bomba: el controlador
 # PTS-2 (servidor HTTP embebido) se satura cuando le llegan varias
@@ -54,6 +54,14 @@ _MAX_DISPENSER_COUNT = 25
 # resultado, así solo una request golpea el equipo físico a la vez.
 _capture_locks: dict[int, threading.Lock] = {}
 _capture_locks_guard = threading.Lock()
+
+
+def _require_role(request: Request, roles: tuple[str, ...]) -> None:
+    if not getattr(request.app.state, "auth_enabled", False):
+        return
+    role = getattr(request.state, "user", {}).get("role")
+    if role not in roles:
+        raise HTTPException(status_code=403, detail="No autorizado para esta operación")
 
 
 def _get_capture_lock(pump_id: int) -> threading.Lock:
@@ -304,8 +312,12 @@ def emergency_stop(
     summary="Paro de emergencia general",
     description="Detiene todas las bombas en el sistema de forma inmediata.",
 )
-def emergency_stop_all(client: PTS2Client = Depends(get_pts2_client)) -> CommandResponse:
+def emergency_stop_all(
+    request: Request,
+    client: PTS2Client = Depends(get_pts2_client),
+) -> CommandResponse:
     """Ejecuta el paro de emergencia en todas las bombas."""
+    _require_role(request, ("Admin", "Manager", "Supervisor"))
     try:
         return CommandResponse(data=client.pumps.emergency_stop_all())
     finally:
@@ -471,10 +483,12 @@ def display(
     description="Bloquea la bomba indicada para impedir nuevas dispensaciones.",
 )
 def lock(
+    request: Request,
     pump_id: int = Path(ge=1, description="ID del surtidor a bloquear."),
     client: PTS2Client = Depends(get_pts2_client),
 ) -> CommandResponse:
     """Bloquea el surtidor seleccionado."""
+    _require_role(request, ("Admin", "Manager", "Supervisor"))
     try:
         return CommandResponse(data=client.pumps.lock(pump_id))
     finally:
@@ -488,10 +502,12 @@ def lock(
     description="Desbloquea la bomba indicada para permitir nuevas dispensaciones.",
 )
 def unlock(
+    request: Request,
     pump_id: int = Path(ge=1, description="ID del surtidor a desbloquear."),
     client: PTS2Client = Depends(get_pts2_client),
 ) -> CommandResponse:
     """Desbloquea el surtidor seleccionado."""
+    _require_role(request, ("Admin", "Manager", "Supervisor"))
     try:
         return CommandResponse(data=client.pumps.unlock(pump_id))
     finally:
@@ -565,6 +581,23 @@ def create_transaction(
     if unit_price is None and request.volume > 0:
         unit_price = request.amount / request.volume
 
+    # Este endpoint también puede ser llamado por reintentos del POS. La venta
+    # física se identifica por cara + número nativo del PTS-2; no insertar una
+    # segunda fila si el mismo despacho ya fue persistido.
+    existing = db.query(PumpTransaction).filter(
+        PumpTransaction.pump_id == pump_id,
+        PumpTransaction.transaction_id == request.transaction_id,
+    ).first()
+    if existing:
+        return CommandResponse(data={
+            "id": existing.id,
+            "transaction_id": existing.transaction_id,
+            "pump_id": existing.pump_id,
+            "status": existing.status,
+            "created": False,
+            "message": "Ya existe",
+        })
+
     # Find current active shift
     active_shift = db.query(Shift).filter(Shift.status == "Active").first()
     active_shift_id = active_shift.shift_id if active_shift else None
@@ -590,7 +623,7 @@ def create_transaction(
     db.add(tx)
     db.commit()
     db.refresh(tx)
-    return CommandResponse(data={"id": tx.id, "transaction_id": tx.transaction_id, "pump_id": tx.pump_id, "status": tx.status})
+    return CommandResponse(data={"id": tx.id, "transaction_id": tx.transaction_id, "pump_id": tx.pump_id, "status": tx.status, "created": True})
 
 
 @router.post(
@@ -1047,6 +1080,7 @@ def process_pending_transaction(
             document_number=request.document_number,
             payment_reference=request.payment_reference,
             cashier_name=request.cashier_name,
+            shift_id=request.shift_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1101,11 +1135,13 @@ def delete_pending_transaction(
     ),
 )
 def get_pump_counters(
+    request: Request,
     pump_id: int = Path(ge=1),
     client: PTS2Client = Depends(get_pts2_client),
     db: Session = Depends(get_db),
 ) -> CommandResponse:
     """Lee los odómetros electrónicos acumulados del surtidor (suma por manguera)."""
+    _require_role(request, ("Admin", "Manager", "Supervisor"))
     from ..pump_counters import read_pump_counters
     try:
         data = read_pump_counters(client, db, pump_id)

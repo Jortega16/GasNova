@@ -35,6 +35,7 @@ interface WizardState {
 
 interface Props {
   isOpen: boolean;
+  currencySymbol?: string;
   nextPumpId: number;
   existingPumpIds: number[];
   onSuccess: (pump: {
@@ -118,7 +119,7 @@ function buildInitialState(nextPumpId: number): WizardState {
   };
 }
 
-export default function PumpConfigWizard({ isOpen, nextPumpId, existingPumpIds, onSuccess, onCancel }: Props) {
+export default function PumpConfigWizard({ isOpen, currencySymbol = '$', nextPumpId, existingPumpIds, onSuccess, onCancel }: Props) {
   const [step, setStep] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -299,7 +300,7 @@ export default function PumpConfigWizard({ isOpen, nextPumpId, existingPumpIds, 
                     placeholder="Nombre del combustible"
                     className="flex-1 bg-[#1b365d]/40 border border-[#355e9e] rounded py-1.5 px-3 text-xs text-white focus:outline-none focus:ring-1 focus:ring-[#93b9ff] font-sans"
                   />
-                  <span className="text-slate-400 text-xs">$</span>
+                  <span className="text-slate-400 text-xs">{currencySymbol}</span>
                   <input
                     type="number"
                     value={fg.price}
@@ -461,7 +462,7 @@ export default function PumpConfigWizard({ isOpen, nextPumpId, existingPumpIds, 
                   {state.nozzles.map((n, i) => (
                     <div key={i} className="flex justify-between pl-2">
                       <span className="text-slate-300">Manguera {i + 1} — {n.fuelGradeName}</span>
-                      <span className="text-emerald-400">${n.price.toFixed(2)}</span>
+                      <span className="text-emerald-400">{currencySymbol}{n.price.toFixed(2)}</span>
                     </div>
                   ))}
                 </div>

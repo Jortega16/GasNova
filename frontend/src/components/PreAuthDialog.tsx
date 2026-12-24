@@ -19,6 +19,15 @@ interface PreAuthDialogProps {
   onCancel: () => void;
 }
 
+function fuelShortLabel(ft: FuelType): string {
+  if (ft === 'Regular Unleaded') return 'Regular';
+  if (ft === 'Premium Unleaded') return 'Súper';
+  if (ft === 'Diesel') return 'Diésel';
+  if (ft === 'Kerosene') return 'Queroseno';
+  if (ft === 'LPG') return 'GLP';
+  return ft;
+}
+
 export default function PreAuthDialog({
   preauthorizingPumpId,
   initialFuelType = "Regular Unleaded",
@@ -29,10 +38,21 @@ export default function PreAuthDialog({
   onConfirm,
   onCancel,
 }: PreAuthDialogProps) {
+  const isCrc = currencySymbol.includes("₡");
+  const isPen = currencySymbol.includes("S/");
+  const amountPresets = isCrc
+    ? ["5000", "10000", "20000", "30000"]
+    : isPen
+      ? ["20", "50", "100", "150"]
+      : ["10", "20", "40", "60"];
+  const defaultAmount = isCrc ? "10000" : isPen ? "50" : "20";
+  const amountStep = isCrc ? "1000" : isPen ? "10" : "5";
+
   const [fuelGrade, setFuelGrade] = useState<FuelType>("Regular Unleaded");
   const [mode, setMode] = useState<"Limit" | "Full">("Limit");
   const [limitType, setLimitType] = useState<"Amount" | "Volume">("Amount");
-  const [amount, setAmount] = useState("20.00");
+  const [amount, setAmount] = useState(defaultAmount);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // El diálogo nunca se desmonta (solo renderiza null cuando está cerrado),
   // así que sin esto el monto de la última pre-autorización quedaba pegado
@@ -41,10 +61,11 @@ export default function PreAuthDialog({
     if (preauthorizingPumpId !== null) {
       setMode("Limit");
       setLimitType("Amount");
-      setAmount("20.00");
+      setAmount(defaultAmount);
       setFuelGrade(initialFuelType);
+      setErrorMsg(null);
     }
-  }, [preauthorizingPumpId, initialFuelType]);
+  }, [preauthorizingPumpId, initialFuelType, defaultAmount]);
 
   if (preauthorizingPumpId === null) return null;
 
@@ -59,9 +80,10 @@ export default function PreAuthDialog({
 
   const handleConfirm = () => {
     if (mode === "Limit" && (!valLimit || isNaN(valLimit) || valLimit <= 0)) {
-      alert("Por favor ingrese un monto o volumen válido para pre-autorizar.");
+      setErrorMsg("Ingresa un monto o volumen válido mayor a cero.");
       return;
     }
+    setErrorMsg(null);
     onConfirm({
       pumpId: preauthorizingPumpId,
       fuelType: fuelGrade,
@@ -111,8 +133,8 @@ export default function PreAuthDialog({
                         : "bg-[#133562]/30 border-[#133562] text-[#87a0cd] hover:border-[#355e9e]"
                     }`}
                   >
-                    <p className="truncate text-[11px] leading-tight">
-                      {p.fuelType.split(" ")[0]}
+                    <p className="truncate text-xs leading-tight">
+                      {fuelShortLabel(p.fuelType)}
                     </p>
                     <span className="font-mono text-[10px] text-slate-300 block font-normal">
                       {currencySymbol}
@@ -167,23 +189,25 @@ export default function PreAuthDialog({
                     type="button"
                     onClick={() => {
                       setLimitType("Amount");
-                      setAmount("20.00");
+                      setAmount(defaultAmount);
+                      setErrorMsg(null);
                     }}
-                    className={`py-1.5 text-center text-[10px] font-bold rounded border cursor-pointer transition-all ${
+                    className={`py-2 text-center text-xs font-bold rounded border cursor-pointer transition-all ${
                       limitType === "Amount"
                         ? "bg-[#355e9e] border-[#93b9ff] text-white"
                         : "bg-slate-800/40 border-slate-700 text-[#87a0cd]"
                     }`}
                   >
-                    Por Monto ($)
+                    Por Monto ({currencySymbol})
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       setLimitType("Volume");
-                      setAmount("5.00");
+                      setAmount("10");
+                      setErrorMsg(null);
                     }}
-                    className={`py-1.5 text-center text-[10px] font-bold rounded border cursor-pointer transition-all ${
+                    className={`py-2 text-center text-xs font-bold rounded border cursor-pointer transition-all ${
                       limitType === "Volume"
                         ? "bg-[#355e9e] border-[#93b9ff] text-white"
                         : "bg-slate-800/40 border-slate-700 text-[#87a0cd]"
@@ -198,44 +222,55 @@ export default function PreAuthDialog({
               <div>
                 <label className="block text-xs font-bold text-[#87a0cd] uppercase tracking-wider mb-2 font-sans">
                   {limitType === "Amount"
-                    ? "Importe Precargado ($)"
+                    ? `Importe Precargado (${currencySymbol})`
                     : `Volumen Precargado (${unitMeasure === "Galones" ? "GAL" : "L"})`}
                 </label>
                 <div className="relative">
-                  <span className="absolute left-3 top-2 text-[#87a0cd] font-mono text-sm">
+                  <span className="absolute left-3 top-2.5 text-[#87a0cd] font-mono text-sm">
                     {limitType === "Amount"
-                      ? "$"
+                      ? currencySymbol
                       : unitMeasure === "Galones"
                         ? "G"
                         : "L"}
                   </span>
                   <input
                     type="number"
-                    step={limitType === "Amount" ? "5" : "1"}
+                    step={limitType === "Amount" ? amountStep : "1"}
                     value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                    className="w-full bg-[#1b365d]/50 border border-[#355e9e] rounded py-1.5 pl-7 pr-3 text-sm text-white font-mono focus:outline-none focus:ring-1 focus:ring-[#93b9ff]"
+                    onChange={(e) => {
+                      setAmount(e.target.value);
+                      setErrorMsg(null);
+                    }}
+                    className="w-full bg-[#1b365d]/50 border border-[#355e9e] rounded-lg py-2 pl-9 pr-3 text-base text-white font-mono font-bold focus:outline-none focus:ring-1 focus:ring-[#93b9ff]"
                   />
                 </div>
 
                 <div className="grid grid-cols-4 gap-2 mt-2">
                   {(limitType === "Amount"
-                    ? ["10.00", "20.00", "45.00", "60.00"]
-                    : ["2.00", "5.00", "10.00", "15.00"]
+                    ? amountPresets
+                    : ["5", "10", "20", "30"]
                   ).map((preset) => (
                     <button
                       key={preset}
                       type="button"
-                      onClick={() => setAmount(preset)}
-                      className="bg-[#2d3133] hover:bg-[#355e9e] font-mono text-xs rounded text-slate-300 hover:text-white py-1 cursor-pointer border border-[#44474e]/40 transition-colors"
+                      onClick={() => {
+                        setAmount(preset);
+                        setErrorMsg(null);
+                      }}
+                      className="min-h-10 bg-[#2d3133] hover:bg-[#355e9e] font-mono text-xs font-bold rounded-lg text-slate-200 hover:text-white py-1.5 cursor-pointer border border-[#44474e]/40 transition-colors"
                     >
                       {limitType === "Amount"
-                        ? `$${preset}`
+                        ? `${currencySymbol}${Number(preset).toLocaleString()}`
                         : `${preset} ${unitMeasure === "Galones" ? "G" : "L"}`}
                     </button>
                   ))}
                 </div>
               </div>
+              {errorMsg && (
+                <p className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs font-bold text-rose-200">
+                  {errorMsg}
+                </p>
+              )}
             </div>
           )}
 
@@ -262,10 +297,10 @@ export default function PreAuthDialog({
           <button
             type="button"
             onClick={handleConfirm}
-            className="flex-1 bg-[#2E7D32] hover:bg-[#2E7D32]/80 text-white font-bold py-2 rounded text-center cursor-pointer transition-all border border-green-700 shadow flex items-center justify-center gap-1"
+            className="flex-1 min-h-11 bg-[#2E7D32] hover:bg-[#2E7D32]/80 text-white font-bold py-2 rounded-lg text-center cursor-pointer transition-all border border-green-700 shadow flex items-center justify-center gap-1"
           >
             <Check className="w-4 h-4" />
-            <span>Confirmar / Liberar</span>
+            <span>Autorizar Cara {preauthorizingPumpId} · {fuelShortLabel(fuelGrade)}</span>
           </button>
         </div>
       </div>

@@ -67,17 +67,26 @@ export async function apiFetch<T>(
         notifyUnauthorized();
       }
       const errText = await res.text();
+      let message = errText || res.statusText;
+      try {
+        const parsed = JSON.parse(errText) as { detail?: unknown; error?: unknown };
+        if (typeof parsed.detail === "string") message = parsed.detail;
+        else if (typeof parsed.error === "string") message = parsed.error;
+      } catch {
+        // Respuesta no-JSON: conservar el texto recibido.
+      }
       return {
         ok: false,
-        error: `API error (${res.status}): ${errText || res.statusText}`,
+        error: `API error (${res.status}): ${message}`,
       };
     }
 
     const json = await res.json();
-    const data = (json && typeof json === "object" && "data" in json)
-      ? json.data
-      : json;
-    return { ok: true, data: data as T };
+    if (json && typeof json === "object" && "data" in json) {
+      const { ok: _ok, data, ...rest } = json as Record<string, unknown>;
+      return { ok: true, data: data as T, ...rest };
+    }
+    return { ok: true, data: json as T };
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : "Network error";
     console.warn(`[GasNova API] Connection to ${path} failed:`, message);
@@ -554,6 +563,7 @@ export const api = {
           document_number: params.document_number,
           payment_reference: params.payment_reference,
           cashier_name: params.cashier_name,
+          shift_id: params.shift_id,
         }),
       },
     );
@@ -743,8 +753,8 @@ export const api = {
 
   async getPumpCounters(pumpId: number): Promise<BackendApiResponse<{
     pump_id: number;
-    total_volume: number;
-    total_amount: number;
+    total_volume: number | null;
+    total_amount: number | null;
     nozzles?: Array<{ nozzle: number; volume: number; amount: number }>;
     source?: string;
     errors?: string[] | null;
@@ -862,12 +872,13 @@ export const api = {
     currency?: string;
     auto_emit?: boolean;
     auto_print?: boolean;
+    sync_profile?: boolean;
     fuel_mappings?: FuelFiscalMappingItem[];
-  }): Promise<BackendApiResponse<BillingConfig>> {
+  }): Promise<BackendApiResponse<BillingConfig> & { sync_warning?: string | null }> {
     return apiFetch<BillingConfig>("billing/config", {
       method: "PUT",
       body: JSON.stringify(payload),
-    });
+    }) as Promise<BackendApiResponse<BillingConfig> & { sync_warning?: string | null }>;
   },
 
   async syncOrbaProfile(overwriteMappings = false): Promise<BackendApiResponse<BillingConfig>> {
@@ -944,6 +955,36 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }) as Promise<BackendApiResponse<FiscalDocumentRecord> & { print_result?: { ok: boolean; message: string } | null }>;
+  },
+
+  async convertFiscalDocumentToInvoice(
+    docId: number,
+    payload: {
+      receiver: NonNullable<EmitFiscalPayload["receiver"]>;
+      vehicle_plate?: string;
+      des_motivo?: string;
+      print_receipt?: boolean;
+      print_station_id?: string | null;
+    },
+  ): Promise<
+    BackendApiResponse<FiscalDocumentRecord> & {
+      credit_note?: FiscalDocumentRecord;
+      invoice?: FiscalDocumentRecord;
+      contingency?: boolean;
+      print_result?: { ok: boolean; message: string } | null;
+    }
+  > {
+    return apiFetch<FiscalDocumentRecord>(`billing/documents/${docId}/convert-to-invoice`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }) as Promise<
+      BackendApiResponse<FiscalDocumentRecord> & {
+        credit_note?: FiscalDocumentRecord;
+        invoice?: FiscalDocumentRecord;
+        contingency?: boolean;
+        print_result?: { ok: boolean; message: string } | null;
+      }
+    >;
   },
 
   async reprintFiscalDocument(

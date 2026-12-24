@@ -143,3 +143,38 @@ def test_automatic_reconciliation_skips_in_manual_and_applies_in_auto():
     run_res = client.post("/sync/reconciliation/run-auto")
     assert run_res.status_code == 200
     assert run_res.json()["data"]["ran"] is True
+
+
+def test_sync_pump_transactions_respects_reconciliation_mode():
+    fake = FakePtsClient(
+        tx_records=[
+            {
+                "Pump": 1,
+                "Transaction": 888,
+                "Nozzle": 1,
+                "Volume": 12.0,
+                "Amount": 6000.0,
+                "Price": 500.0,
+                "DateTime": "2026-12-20T12:05:00",
+                "FuelGradeName": "Regular",
+            }
+        ]
+    )
+    client, SessionLocal = _make_client(role="Admin", fake_pts=fake)
+
+    with SessionLocal() as db:
+        db.add(DeviceUnit(pump_id=1, native_unit="L"))
+        db.commit()
+
+    # Modo automático por defecto → 200 OK y aplica propuestas accionables de forma segura
+    res_auto = client.post("/sync/pump-transactions")
+    assert res_auto.status_code == 200, res_auto.text
+    auto_data = res_auto.json()["data"]
+    assert auto_data["sync_source"] == "auto_reconciliation"
+    assert auto_data["pending_inserted"] == 1
+    assert auto_data["reconciliation_summary"]["ok"] is True
+
+    # Modo manual → 409 Conflict pidiendo usar vista previa o cambiar modo
+    client.put("/sync/reconciliation/config", json={"mode": "manual", "interval_minutes": 15, "lookback_hours": 24})
+    res_manual = client.post("/sync/pump-transactions")
+    assert res_manual.status_code == 409

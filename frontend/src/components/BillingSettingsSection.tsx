@@ -13,7 +13,7 @@ export default function BillingSettingsSection() {
 
   const [config, setConfig] = useState<BillingConfig | null>(null);
   const [enabled, setEnabled] = useState(false);
-  const [baseUrl, setBaseUrl] = useState('https://facturasbx.solucionesorba.com');
+  const [baseUrl, setBaseUrl] = useState('https://apifacturasbx.solucionesorba.com');
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [countryCode, setCountryCode] = useState<'CR' | 'PE'>('CR');
   const [esPrueba, setEsPrueba] = useState(true);
@@ -63,17 +63,19 @@ export default function BillingSettingsSection() {
     setSaving(true);
     setFeedback(null);
     try {
+      const shouldSyncProfile =
+        Boolean(apiKeyInput.trim()) || Boolean(config?.has_api_key && !config?.emitter_profile);
       const [res, printRes] = await Promise.all([
         api.updateBillingConfig({
           enabled,
           base_url: baseUrl.trim(),
           api_key: apiKeyInput.trim() || undefined,
-          country_code: countryCode,
           es_prueba: esPrueba,
           default_serie: defaultSerie.trim(),
           currency: currency.trim(),
           auto_emit: autoEmit,
           auto_print: autoPrint,
+          sync_profile: shouldSyncProfile,
           fuel_mappings: mappings,
         }),
         api.updatePrintConfig({
@@ -90,12 +92,19 @@ export default function BillingSettingsSection() {
         window.dispatchEvent(new CustomEvent(BILLING_CONFIG_UPDATED_EVENT, { detail: res.data }));
       }
       setApiKeyInput('');
-      setFeedback({
-        kind: 'ok',
-        text: printRes.ok
-          ? 'Configuración de facturación electrónica e impresión fiscal guardada.'
-          : 'Configuración fiscal guardada (no se pudo actualizar ancho/QR de impresora).',
-      });
+      if (res.sync_warning) {
+        setFeedback({
+          kind: 'err',
+          text: `Configuración guardada, pero no se pudo validar el API Key con Orba para detectar país: ${res.sync_warning}`,
+        });
+      } else {
+        setFeedback({
+          kind: 'ok',
+          text: printRes.ok
+            ? 'Configuración de facturación electrónica e impresión fiscal guardada.'
+            : 'Configuración fiscal guardada (no se pudo actualizar ancho/QR de impresora).',
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -187,20 +196,20 @@ export default function BillingSettingsSection() {
             <input
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder="https://facturasbx.solucionesorba.com"
+              placeholder="https://apifacturasbx.solucionesorba.com"
               className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-800 focus:border-[#1b365d] focus:outline-none"
             />
             <div className="mt-1.5 flex gap-2">
               <button
                 type="button"
-                onClick={() => setBaseUrl(config?.sandbox_url || 'https://facturasbx.solucionesorba.com')}
+                onClick={() => setBaseUrl(config?.sandbox_url || 'https://apifacturasbx.solucionesorba.com')}
                 className="rounded-lg bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-800 hover:bg-amber-100 cursor-pointer"
               >
                 Usar Sandbox
               </button>
               <button
                 type="button"
-                onClick={() => setBaseUrl(config?.prod_url || 'https://platform.facturacionorba.com')}
+                onClick={() => setBaseUrl(config?.prod_url || 'https://api.facturacionorba.com')}
                 className="rounded-lg bg-emerald-50 px-2 py-1 text-[10px] font-bold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
               >
                 Usar Producción
@@ -210,31 +219,40 @@ export default function BillingSettingsSection() {
 
           <div>
             <label className="mb-1 block text-[11px] font-bold uppercase text-slate-500">
-              API Key TPV {config?.has_api_key && <span className="font-mono text-emerald-700">({config.api_key_masked})</span>}
+              API Key de Integración {config?.has_api_key && <span className="font-mono text-emerald-700">({config.api_key_masked})</span>}
             </label>
             <input
               type="password"
               value={apiKeyInput}
               onChange={(e) => setApiKeyInput(e.target.value)}
-              placeholder={config?.has_api_key ? 'Dejar vacío para mantener la actual' : 'orba_tpv_...'}
+              placeholder={config?.has_api_key ? 'Dejar vacío para mantener la actual' : 'orba_test_... o orba_live_... (o orba_tpv_...)'}
               className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs text-slate-800 focus:border-[#1b365d] focus:outline-none"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-[11px] font-bold uppercase text-slate-500">País fiscal</label>
-            <select
-              value={countryCode}
-              onChange={(e) => {
-                const next = e.target.value as 'CR' | 'PE';
-                setCountryCode(next);
-                setCurrency(next === 'PE' ? 'PEN' : 'CRC');
-              }}
-              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 focus:border-[#1b365d] focus:outline-none"
-            >
-              <option value="CR">🇨🇷 Costa Rica (Hacienda v4.4)</option>
-              <option value="PE">🇵🇪 Perú (SUNAT UBL 2.1)</option>
-            </select>
+            <label className="mb-1 block text-[11px] font-bold uppercase text-slate-500">País fiscal (automático)</label>
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+              {config?.emitter_profile?.tenant?.country_code ? (
+                <>
+                  <p className="font-bold text-slate-900">
+                    {config.emitter_profile.tenant.country_code === 'PE'
+                      ? '🇵🇪 Perú (SUNAT UBL 2.1)'
+                      : '🇨🇷 Costa Rica (Hacienda v4.4)'}
+                  </p>
+                  <p className="text-[10px] text-slate-500">
+                    Detectado automáticamente por la API Key · {config.api_mode === 'v2' ? 'Public API v2' : 'TPV / CNX'}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="font-semibold text-slate-600">Se detectará automáticamente según la API Key</p>
+                  <p className="text-[10px] text-slate-500">
+                    Guarda o sincroniza tu API Key de FacturacionOrba para identificar CR o PE.
+                  </p>
+                </>
+              )}
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -256,6 +274,7 @@ export default function BillingSettingsSection() {
                 <option value="CRC">CRC (Colones)</option>
                 <option value="PEN">PEN (Soles)</option>
                 <option value="USD">USD (Dólares)</option>
+                <option value="GTQ">GTQ (Quetzales)</option>
               </select>
             </div>
           </div>

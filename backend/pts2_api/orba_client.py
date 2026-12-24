@@ -40,7 +40,7 @@ DEFAULT_FUEL_MAPPINGS_CR = [
         "fuel_type": "Regular Unleaded",
         "display_name": "Gasolina Regular",
         "product_code": "REG",
-        "cabys_code": "3331000000000",
+        "cabys_code": "3331100029900",
         "unit_measure": "L",
         "tax_rate": 0.0,
         "tip_afe_igv": "30",
@@ -50,7 +50,7 @@ DEFAULT_FUEL_MAPPINGS_CR = [
         "fuel_type": "Premium Unleaded",
         "display_name": "Gasolina Super",
         "product_code": "SUP",
-        "cabys_code": "3331000000000",
+        "cabys_code": "3331100010000",
         "unit_measure": "L",
         "tax_rate": 0.0,
         "tip_afe_igv": "30",
@@ -60,7 +60,7 @@ DEFAULT_FUEL_MAPPINGS_CR = [
         "fuel_type": "Diesel",
         "display_name": "Diesel",
         "product_code": "DSL",
-        "cabys_code": "3336000000000",
+        "cabys_code": "3336001000200",
         "unit_measure": "L",
         "tax_rate": 0.0,
         "tip_afe_igv": "30",
@@ -70,7 +70,7 @@ DEFAULT_FUEL_MAPPINGS_CR = [
         "fuel_type": "LPG",
         "display_name": "GLP Automotriz",
         "product_code": "GLP",
-        "cabys_code": "3342000000000",
+        "cabys_code": "3342900000000",
         "unit_measure": "L",
         "tax_rate": 0.0,
         "tip_afe_igv": "30",
@@ -80,13 +80,31 @@ DEFAULT_FUEL_MAPPINGS_CR = [
         "fuel_type": "Kerosene",
         "display_name": "Queroseno",
         "product_code": "KER",
-        "cabys_code": "3334000000000",
+        "cabys_code": "3334900000000",
         "unit_measure": "L",
         "tax_rate": 0.0,
         "tip_afe_igv": "30",
         "tax_treatment": "no_sujeto_sin_credito",
     },
 ]
+
+# Códigos padre que no existen como hoja válida en el catálogo CAByS del BCCR/Hacienda CR
+LEGACY_INVALID_CR_CABYS = {
+    "3331000000000",
+    "3336000000000",
+    "3342000000000",
+    "3334000000000",
+}
+
+_CR_CABYS_BY_FUEL = {tpl["fuel_type"]: tpl["cabys_code"] for tpl in DEFAULT_FUEL_MAPPINGS_CR}
+
+
+def resolve_valid_cr_cabys(fuel_type: str, current_cabys: str) -> str:
+    """Reemplaza únicamente los códigos heredados inválidos por el código CAByS oficial de CR."""
+    cleaned = (current_cabys or "").strip()
+    if cleaned and cleaned not in LEGACY_INVALID_CR_CABYS:
+        return cleaned
+    return _CR_CABYS_BY_FUEL.get(fuel_type, "3331100029900")
 
 DEFAULT_FUEL_MAPPINGS_PE = [
     {
@@ -271,6 +289,14 @@ def get_fuel_mapping_dict(db: Session, country_code: str) -> dict[str, FuelFisca
     rows = db.query(FuelFiscalMapping).all()
     if not rows:
         rows = seed_fuel_fiscal_mappings(db, country_code)
+    elif country_code.upper() == "CR":
+        migrated = False
+        for row in rows:
+            if (row.cabys_code or "").strip() in LEGACY_INVALID_CR_CABYS:
+                row.cabys_code = resolve_valid_cr_cabys(row.fuel_type, row.cabys_code or "")
+                migrated = True
+        if migrated:
+            db.commit()
     return {r.fuel_type: r for r in rows}
 
 
@@ -614,7 +640,9 @@ def build_orba_payload(
         "tipoOperacion": "0101",
         "tipoDoc": document_type,
         "serie": default_serie,
-        "fechaEmision": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        # No enviar fechaEmision local: FacturacionOrba fija automáticamente
+        # timezone.now() en la zona horaria fiscal (CR/PE) al recibir la
+        # solicitud, evitando el rechazo -53 de Hacienda por desfase de reloj.
         "tipoMoneda": currency or ("PEN" if is_pe else "CRC"),
         "condicionVenta": condition_of_sale or "01",
         "plazoCredito": int(credit_days or 0),

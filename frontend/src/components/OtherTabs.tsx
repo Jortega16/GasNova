@@ -23,6 +23,7 @@ import {
   EDITABLE_FUEL_OPTIONS,
 } from '../utils/pumpMapping';
 import { MAX_DISPENSER_COUNT } from '../config';
+import { currencySymbol as displayCurrencySymbol, resolveCurrencyCode } from '../utils/currency';
 
 // Headers para los fetch directos al API de impresión (no pasan por apiFetch)
 const printApiHeaders = (): Record<string, string> => {
@@ -303,7 +304,15 @@ export default function OtherTabs({
         if (!res || !res.ok || !res.data) return;
         const data = res.data;
         if (data.unit_measure) setUnitMeasure(data.unit_measure);
-        if (data.currency_symbol) setCurrencySymbol(data.currency_symbol);
+        const code = resolveCurrencyCode(
+          data.orba_currency,
+          data.currency_code,
+          data.currency_symbol,
+          data.station_country,
+        );
+        const effectiveCurrency = displayCurrencySymbol(code, data.currency_symbol || '$');
+        setCurrencySymbol(effectiveCurrency);
+        setPCurrencySymbol(effectiveCurrency);
         if (data.station_country) setStationCountry(data.station_country);
         if (data.station_city) setStationCity(data.station_city);
         if (data.station_canton !== undefined) setStationCanton(data.station_canton);
@@ -414,6 +423,8 @@ export default function OtherTabs({
     try {
       await api.updateSystemSetting('unit_measure', unitMeasure);
       await api.updateSystemSetting('currency_symbol', currencySymbol);
+      await api.updatePrintConfig({ currency_symbol: currencySymbol });
+      setPCurrencySymbol(currencySymbol);
       await api.updateSystemSetting('station_country', stationCountry);
       await api.updateSystemSetting('station_city', stationCity);
       await api.updateSystemSetting('station_canton', stationCanton);
@@ -682,7 +693,7 @@ export default function OtherTabs({
                 {displayedTransactions.length} {displayedTransactions.length === 1 ? 'Transacción' : 'Transacciones'}
               </span>
               <span className="text-xs font-mono font-bold bg-[#1b365d] text-white px-3 py-1 rounded-full shadow-sm">
-                Total Recaudado: ${displayedTransactions.reduce((s,t) => s+t.amount, 0).toFixed(2)}
+                Total Recaudado: {currencySymbol}{displayedTransactions.reduce((s,t) => s+t.amount, 0).toFixed(2)}
               </span>
             </div>
           </div>
@@ -763,7 +774,7 @@ export default function OtherTabs({
                       <td className="px-4 py-3 text-xs font-mono text-slate-800 font-bold">{t.pumpName}</td>
                       <td className="px-4 py-3 font-semibold text-slate-800">{fuelTypeTranslations[t.fuelType] || t.fuelType}</td>
                       <td className="px-4 py-3 text-right font-mono font-medium text-slate-600">{t.volume.toFixed(3)} {unitMeasure === 'Galones' ? 'G' : 'L'}</td>
-                      <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">${t.amount.toFixed(2)}</td>
+                      <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">{currencySymbol}{t.amount.toFixed(2)}</td>
                       <td className="px-4 py-3 text-right text-xs">
                         <span className={`px-2 py-0.5 rounded font-mono font-bold ${
                           t.paymentType === 'Cash' ? 'bg-green-100 text-green-800' : 'bg-blue-100 text-blue-800'
@@ -893,8 +904,8 @@ export default function OtherTabs({
                     <tr key={card.id} className="hover:bg-slate-50">
                       <td className="px-4 py-3 font-mono text-xs font-bold text-slate-700">{card.id}</td>
                       <td className="px-4 py-3 font-semibold text-slate-800">{card.holder}</td>
-                      <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">${card.limit.toFixed(2)}</td>
-                      <td className="px-4 py-3 text-right font-mono text-slate-600">${card.currentUsed.toFixed(2)}</td>
+                      <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">{currencySymbol}{card.limit.toFixed(2)}</td>
+                      <td className="px-4 py-3 text-right font-mono text-slate-600">{currencySymbol}{card.currentUsed.toFixed(2)}</td>
                       <td className="px-4 py-3 text-center">
                         <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
                           card.status === 'Active' ? 'bg-green-100 text-green-700' :
@@ -1794,14 +1805,15 @@ export default function OtherTabs({
                     { label: 'R.U.C. / NIT', value: pStationRuc, set: setPStationRuc, placeholder: '20459871402' },
                     { label: 'Dirección', value: pStationAddress, set: setPStationAddress, placeholder: 'Av. Principal 123' },
                     { label: 'Teléfono', value: pStationPhone, set: setPStationPhone, placeholder: 'Tel: 2234-5678' },
-                    { label: 'Símbolo de moneda', value: pCurrencySymbol, set: setPCurrencySymbol, placeholder: '$' },
+                    { label: 'Moneda global', value: currencySymbol, set: setPCurrencySymbol, placeholder: '$' },
                   ].map(({ label, value, set, placeholder }) => (
                     <div key={label}>
                       <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">{label}</label>
                       <input
                         type="text"
                         value={value}
-                        onChange={e => set(e.target.value)}
+                        onChange={e => label === 'Moneda global' ? undefined : set(e.target.value)}
+                        disabled={label === 'Moneda global'}
                         placeholder={placeholder}
                         className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 bg-slate-50"
                       />
@@ -2040,13 +2052,16 @@ export default function OtherTabs({
                     <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">
                       Símbolo de Moneda
                     </label>
-                    <input
-                      type="text"
+                    <select
                       value={currencySymbol}
                       onChange={e => setCurrencySymbol(e.target.value)}
-                      placeholder="e.g. $, Q, LPS"
                       className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 bg-slate-50"
-                    />
+                    >
+                      <option value="₡">₡ — Colon costarricense (CRC)</option>
+                      <option value="S/">S/ — Sol peruano (PEN)</option>
+                      <option value="Q">Q — Quetzal guatemalteco (GTQ)</option>
+                      <option value="$">$ — Dólar estadounidense (USD)</option>
+                    </select>
                   </div>
                 </div>
 

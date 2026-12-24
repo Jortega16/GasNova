@@ -266,3 +266,4 @@ class PendingTransactionProcess(ApiModel):
     document_number: str | None = None
     payment_reference: str | None = None
     cashier_name: str | None = None
+    shift_id: str | None = None

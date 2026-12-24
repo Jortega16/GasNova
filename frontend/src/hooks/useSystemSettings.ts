@@ -3,10 +3,12 @@ import { api } from '../api';
 import type { FuelType, PriceConfig } from '../types';
 import { INITIAL_PRICES } from '../data';
 import type { UnitMeasure } from '../utils/units';
+import { currencySymbol, resolveCurrencyCode } from '../utils/currency';
 
 export interface SystemSettings {
   unitMeasure: UnitMeasure;
   currencySymbol: string;
+  currencyCode: string;
   stationCountry: string;
   stationCity: string;
   stationCanton: string;
@@ -29,6 +31,7 @@ interface UseSystemSettingsReturn {
 const DEFAULTS: SystemSettings = {
   unitMeasure: 'Litros',
   currencySymbol: '$',
+  currencyCode: 'USD',
   stationCountry: 'Guatemala',
   stationCity: 'Ciudad de Guatemala',
   stationCanton: '',
@@ -64,10 +67,25 @@ export function useSystemSettings(): UseSystemSettingsReturn {
       if (!res.ok || !res.data) return;
       const data = res.data;
 
+      const rawCountry = data.station_country ?? DEFAULTS.stationCountry;
+      const effectiveCurrencyCode = resolveCurrencyCode(
+        data.orba_currency,
+        data.currency_code,
+        data.currency_symbol,
+        data.station_country,
+      );
+      const rawCurrency = currencySymbol(effectiveCurrencyCode, data.currency_symbol ?? DEFAULTS.currencySymbol);
+      const effectiveCountry =
+        (data.orba_country_code === 'PE' || data.orba_country_code === 'CR') &&
+        (!data.station_country || (data.station_country === 'Guatemala' && rawCurrency !== 'Q'))
+          ? (data.orba_country_code === 'PE' ? 'Perú' : 'Costa Rica')
+          : rawCountry;
+
       setSettings({
         unitMeasure: data.unit_measure === 'Galones' ? 'Galones' : 'Litros',
-        currencySymbol: data.currency_symbol ?? DEFAULTS.currencySymbol,
-        stationCountry: data.station_country ?? DEFAULTS.stationCountry,
+        currencySymbol: rawCurrency,
+        currencyCode: effectiveCurrencyCode,
+        stationCountry: effectiveCountry,
         stationCity: data.station_city ?? DEFAULTS.stationCity,
         stationCanton: data.station_canton ?? DEFAULTS.stationCanton,
         stationDepartment: data.station_department ?? DEFAULTS.stationDepartment,
@@ -90,7 +108,7 @@ export function useSystemSettings(): UseSystemSettingsReturn {
           const existing = byFuel.get(fuelType);
           if ((!isNaN(parsed) && parsed > 0) || ptsName) {
             let resolvedPrice = !isNaN(parsed) && parsed > 0 ? parsed : (existing?.price ?? 0);
-            if ((data.station_country ?? DEFAULTS.stationCountry) === 'Guatemala' && resolvedPrice >= 100) {
+            if (effectiveCountry === 'Guatemala' && rawCurrency === 'Q' && resolvedPrice >= 100) {
               resolvedPrice /= 100;
               normalizedGuatemalaPrice = true;
             }

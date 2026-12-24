@@ -17,6 +17,7 @@ interface FooterProps {
   autoConsolidateMinutes?: number;
   isApiOnline?: boolean;
   isPts2Online?: boolean;
+  operatorMode?: boolean;
 }
 
 export default function Footer({
@@ -28,7 +29,8 @@ export default function Footer({
   pendingAutoConsolidationInfo,
   autoConsolidateMinutes = 5,
   isApiOnline = false,
-  isPts2Online = false
+  isPts2Online = false,
+  operatorMode = false,
 }: FooterProps) {
   const [lastSyncTime, setLastSyncTime] = useState<string>('10:31 AM');
   const [syncing, setSyncing] = useState<boolean>(false);
@@ -133,7 +135,7 @@ export default function Footer({
       </div>
 
       {/* Middle: Simulation toggle play/pause */}
-      <div className="flex w-full min-w-0 flex-wrap items-center justify-center gap-2 bg-[#2d3133] px-3 py-1 rounded border border-[#44474e]/50 lg:w-auto" id="simulation-indicator">
+      {!operatorMode && <div className="flex w-full min-w-0 flex-wrap items-center justify-center gap-2 bg-[#2d3133] px-3 py-1 rounded border border-[#44474e]/50 lg:w-auto" id="simulation-indicator">
         <span className="text-[10px] text-[#87a0cd] font-sans font-bold">SIMULADOR DE FLUJO:</span>
         <button
           onClick={() => setIsSimulating(!isSimulating)}
@@ -162,7 +164,7 @@ export default function Footer({
             <span className="relative inline-flex rounded-full h-2 w-2 bg-[#2E7D32]"></span>
           </span>
         )}
-      </div>
+      </div>}
 
       {/* Right side: Sync controls & clocks */}
       <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2 lg:w-auto lg:justify-end lg:gap-4">

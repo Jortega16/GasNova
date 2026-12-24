@@ -30,6 +30,15 @@ const FUEL_COLORS: Record<string, string> = {
   'LPG': 'bg-rose-500',
 };
 
+const classifyPayment = (paymentType?: string): 'cash' | 'transfer' | 'card' => {
+  const norm = (paymentType || '').toLowerCase();
+  if (norm.includes('cash') || norm.includes('efectivo')) return 'cash';
+  if (norm.includes('sinpe') || norm.includes('yape') || norm.includes('plin') || norm.includes('transfer')) {
+    return 'transfer';
+  }
+  return 'card';
+};
+
 export default function ShiftReceiptModal({
   show,
   shiftDetails,
@@ -48,10 +57,16 @@ export default function ShiftReceiptModal({
       await Promise.allSettled(
         dispensers.map(async d => {
           const res = await api.getPumpCounters(d.id);
+          const vol = res.ok && res.data && typeof res.data.total_volume === 'number' && Number.isFinite(res.data.total_volume)
+            ? res.data.total_volume
+            : null;
+          const amt = res.ok && res.data && typeof res.data.total_amount === 'number' && Number.isFinite(res.data.total_amount)
+            ? res.data.total_amount
+            : 0;
           results[d.id] = {
-            vol: res.ok && res.data ? res.data.total_volume : 0,
-            amt: res.ok && res.data ? res.data.total_amount : 0,
-            ok: !!(res.ok && res.data),
+            vol: vol ?? 0,
+            amt,
+            ok: vol !== null,
           };
         })
       );
@@ -63,10 +78,11 @@ export default function ShiftReceiptModal({
   if (!show) return null;
 
   const unit = unitMeasure === "Galones" ? "Gal" : "L";
-  const totalAmount = transactions.reduce((s, t) => s + t.amount, 0);
+  const collectedAmount = transactions.reduce((s, t) => s + t.amount, 0);
   const totalVolume = transactions.reduce((s, t) => s + t.volume, 0);
-  const cashAmount = transactions.filter(t => t.paymentType === "Cash").reduce((s, t) => s + t.amount, 0);
-  const cardAmount = transactions.filter(t => t.paymentType !== "Cash").reduce((s, t) => s + t.amount, 0);
+  const cashAmount = transactions.filter(t => classifyPayment(t.paymentType) === 'cash').reduce((s, t) => s + t.amount, 0);
+  const transferAmount = transactions.filter(t => classifyPayment(t.paymentType) === 'transfer').reduce((s, t) => s + t.amount, 0);
+  const cardAmount = transactions.filter(t => classifyPayment(t.paymentType) === 'card').reduce((s, t) => s + t.amount, 0);
 
   const fuelRows = (["Regular Unleaded", "Premium Unleaded", "Diesel", "Kerosene", "LPG"] as FuelType[]).map(key => ({
     key,
@@ -138,33 +154,39 @@ export default function ShiftReceiptModal({
             </div>
           </div>
 
-          {/* Total card */}
-          <div className="bg-[#1b365d] rounded-xl p-4 flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <TrendingUp className="w-5 h-5 text-[#93b9ff]" />
-              <div>
+          {/* Totals: Total Recaudado + Total de Ventas del Turno */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="bg-[#1b365d] rounded-xl p-4 flex flex-col justify-between gap-1">
+              <div className="flex items-center gap-1.5">
+                <Banknote className="w-4 h-4 text-[#93b9ff] shrink-0" />
                 <p className="text-[10px] text-slate-300 uppercase tracking-wide font-semibold">Total Recaudado</p>
-                <p className="text-[10px] text-slate-400">{transactions.length} transacciones · {totalVolume.toFixed(3)} {unit}</p>
               </div>
+              <p className="text-2xl font-black text-white font-mono leading-tight">{currencySymbol}{collectedAmount.toFixed(2)}</p>
+              <p className="text-[10px] text-slate-300">{transactions.length} cobradas · {totalVolume.toFixed(3)} {unit}</p>
             </div>
-            <p className="text-2xl font-black text-white font-mono">{currencySymbol}{totalAmount.toFixed(2)}</p>
+            <div className="bg-blue-700 rounded-xl p-4 flex flex-col justify-between gap-1">
+              <div className="flex items-center gap-1.5">
+                <TrendingUp className="w-4 h-4 text-blue-200 shrink-0" />
+                <p className="text-[10px] text-blue-100 uppercase tracking-wide font-semibold">Total Ventas del Turno</p>
+              </div>
+              <p className="text-2xl font-black text-white font-mono leading-tight">{currencySymbol}{collectedAmount.toFixed(2)}</p>
+              <p className="text-[10px] text-blue-100">{transactions.length} ventas · {totalVolume.toFixed(3)} {unit}</p>
+            </div>
           </div>
 
           {/* Payment breakdown */}
-          <div className="grid grid-cols-2 gap-3">
-            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 flex items-center gap-2.5">
-              <Banknote className="w-5 h-5 text-emerald-600 shrink-0" />
-              <div>
-                <p className="text-[10px] text-emerald-600 font-semibold uppercase tracking-wide">Efectivo</p>
-                <p className="text-sm font-bold text-emerald-800">{currencySymbol}{cashAmount.toFixed(2)}</p>
-              </div>
+          <div className="grid grid-cols-3 gap-2">
+            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5">
+              <p className="text-[10px] text-emerald-600 font-semibold uppercase tracking-wide">Efectivo</p>
+              <p className="text-sm font-bold text-emerald-800 font-mono mt-0.5">{currencySymbol}{cashAmount.toFixed(2)}</p>
             </div>
-            <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 flex items-center gap-2.5">
-              <CreditCard className="w-5 h-5 text-blue-600 shrink-0" />
-              <div>
-                <p className="text-[10px] text-blue-600 font-semibold uppercase tracking-wide">Tarjetas</p>
-                <p className="text-sm font-bold text-blue-800">{currencySymbol}{cardAmount.toFixed(2)}</p>
-              </div>
+            <div className="bg-blue-50 border border-blue-200 rounded-xl p-2.5">
+              <p className="text-[10px] text-blue-600 font-semibold uppercase tracking-wide">Tarjeta</p>
+              <p className="text-sm font-bold text-blue-800 font-mono mt-0.5">{currencySymbol}{cardAmount.toFixed(2)}</p>
+            </div>
+            <div className="bg-purple-50 border border-purple-200 rounded-xl p-2.5">
+              <p className="text-[10px] text-purple-600 font-semibold uppercase tracking-wide">SINPE / Transf.</p>
+              <p className="text-sm font-bold text-purple-800 font-mono mt-0.5">{currencySymbol}{transferAmount.toFixed(2)}</p>
             </div>
           </div>
 

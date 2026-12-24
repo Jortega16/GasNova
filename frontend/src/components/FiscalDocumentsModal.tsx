@@ -148,6 +148,7 @@ export default function FiscalDocumentsModal({ open, onClose, printStationId }: 
               <thead className="sticky top-0 bg-slate-900 text-[10px] uppercase text-slate-500">
                 <tr>
                   <th className="py-2 px-3 text-left">Fecha</th>
+                  <th className="py-2 text-left">Turno</th>
                   <th className="py-2 text-left">Tipo / Número</th>
                   <th className="py-2 text-left">Cliente</th>
                   <th className="py-2 text-right">Total</th>
@@ -165,6 +166,9 @@ export default function FiscalDocumentsModal({ open, onClose, printStationId }: 
                       <td className="py-2 px-3 font-mono text-[10px] text-slate-400">
                         {(doc.emitted_at || doc.created_at || '').slice(0, 16).replace('T', ' ')}
                       </td>
+                      <td className="py-2 font-mono text-[10px] text-slate-400">
+                        {doc.shift_id || '—'}
+                      </td>
                       <td className="py-2">
                         <span className="font-bold text-white">{typeLbl}</span>{' '}
                         <span className="font-mono text-[11px] text-slate-300">{doc.consecutive || `#${doc.id}`}</span>
@@ -180,6 +184,14 @@ export default function FiscalDocumentsModal({ open, onClose, printStationId }: 
                         <span className={`inline-block rounded-full border px-2 py-0.5 text-[10px] font-bold ${badge.cls}`}>
                           {badge.label}
                         </span>
+                        {doc.last_error && (
+                          <p
+                            title={doc.last_error}
+                            className="mt-1 max-w-[240px] mx-auto truncate text-[10px] text-rose-300"
+                          >
+                            {doc.last_error}
+                          </p>
+                        )}
                       </td>
                       <td className="py-2 px-3 text-right">
                         <div className="inline-flex gap-1">

@@ -100,8 +100,7 @@ const NozzleTransactionsModal: React.FC<NozzleTransactionsModalProps> = ({
     if (!billingSuccessDoc) return;
     const productLabel = fuelType === 'Regular Unleaded' ? 'Regular 90 Oct' : fuelType === 'Premium Unleaded' ? 'Súper 95 Oct' : 'Diesel B5';
     const lines = [
-      'GASNOVA OUTLET',
-      'R.U.C. 20459871402 - ESTACIÓN CENTRAL',
+      'ESTACIÓN GASNOVA',
       '----------------------------------------',
       `DOCUMENTO: ${billingSuccessDoc.type === 'invoice' ? 'FACTURA ELECTRÓNICA' : 'BOLETA DE VENTA'}`,
       `NÚMERO: ${billingSuccessDoc.docNumber}`,
@@ -335,8 +334,8 @@ const NozzleTransactionsModal: React.FC<NozzleTransactionsModalProps> = ({
                   {/* Red thermal banner pattern */}
                   <div className="absolute top-0 inset-x-0 h-1 bg-[#1b365d]" />
                   <div className="text-center font-sans">
-                    <p className="font-black text-[10px] text-slate-900 uppercase tracking-wide">⛽ GASNOVA OUTLET</p>
-                    <p className="text-[7.5px] text-slate-500">R.U.C. 20459871402 • ESTACIÓN CENTRAL</p>
+                    <p className="font-black text-[10px] text-slate-900 uppercase tracking-wide">⛽ ESTACIÓN GASNOVA</p>
+                    <p className="text-[7.5px] text-slate-500">Comprobante interno</p>
                   </div>
                   <div className="border-t border-dashed border-slate-300 pt-2 space-y-1 text-slate-800">
                     <p><span className="font-bold">DOCUMENTO:</span> {billingSuccessDoc.type === 'invoice' ? 'FACTURA ELECTRÓNICA' : 'BOLETA DE VENTA'}</p>
@@ -393,6 +392,7 @@ const NozzleTransactionsModal: React.FC<NozzleTransactionsModalProps> = ({
                         cashierName: currentUser?.name,
                         clientName: billingSuccessDoc.clientName,
                         clientRuc: billingSuccessDoc.clientRuc,
+                        currencySymbol,
                       };
                       const backendRes = await api.printReceipt({
                         doc_type: receiptData.docType,
@@ -443,7 +443,7 @@ const NozzleTransactionsModal: React.FC<NozzleTransactionsModalProps> = ({
                       </span>
                     </div>
                     <div>
-                      <span className="text-[9px] text-slate-500 block">Total Soles</span>
+                      <span className="text-[9px] text-slate-500 block">Total</span>
                       <span className="font-bold text-amber-400 font-mono">{currencySymbol}{activeCombinedTx.amount.toFixed(2)}</span>
                     </div>
                     <div className="pt-1">
@@ -588,26 +588,13 @@ const NozzleTransactionsModal: React.FC<NozzleTransactionsModalProps> = ({
                     <div className="space-y-3">
                       <div className="space-y-1">
                         <label className="text-[9px] text-slate-400 font-bold block uppercase">RUC del Cliente</label>
-                        <div className="flex gap-2">
-                          <input
-                            type="text"
-                            value={invoiceClientRuc}
-                            onChange={(e) => setInvoiceClientRuc(e.target.value)}
-                            placeholder="Ej: 20459871402"
-                            className="bg-slate-900 border border-slate-800 text-slate-100 placeholder-slate-550 rounded px-2 py-1 text-[11px] font-mono w-full focus:outline-none focus:border-indigo-500"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setInvoiceClientRuc('20612048590');
-                              setInvoiceClientName('SERVICIOS LOGISTICOS GENERALES S.A.');
-                            }}
-                            className="text-[9px] bg-slate-800 hover:bg-slate-705 text-slate-300 px-2 py-1 rounded border border-slate-700 font-bold cursor-pointer"
-                            title="Autorellenar para test rápido"
-                          >
-                            AUTO
-                          </button>
-                        </div>
+                        <input
+                          type="text"
+                          value={invoiceClientRuc}
+                          onChange={(e) => setInvoiceClientRuc(e.target.value)}
+                          placeholder="Cédula o RUC del cliente"
+                          className="bg-slate-900 border border-slate-800 text-slate-100 placeholder-slate-550 rounded px-2 py-1 text-[11px] font-mono w-full focus:outline-none focus:border-indigo-500"
+                        />
                       </div>
 
                       <div className="space-y-1">

@@ -16,6 +16,9 @@ interface FiscalCheckoutModalProps {
   open: boolean;
   config: BillingConfig;
   lines: CheckoutLineDraft[];
+  initialDocType?: '01' | '03';
+  initialPaymentMethod?: string;
+  promotionLabel?: string;
   shiftId?: string;
   cashierName?: string;
   printStationId?: string | null;
@@ -74,6 +77,9 @@ export default function FiscalCheckoutModal({
   open,
   config,
   lines,
+  initialDocType,
+  initialPaymentMethod,
+  promotionLabel,
   shiftId,
   cashierName,
   printStationId,
@@ -81,14 +87,12 @@ export default function FiscalCheckoutModal({
   onClose,
   onConfirmed,
 }: FiscalCheckoutModalProps) {
-  const syncedCountry = config.emitter_profile?.tenant?.country_code;
-  const countryLocked = syncedCountry === 'CR' || syncedCountry === 'PE';
   const orbaReady = Boolean(config.enabled && config.has_api_key);
-
-  const [activeCountry, setActiveCountry] = useState<'CR' | 'PE'>(
-    countryLocked ? (syncedCountry as 'CR' | 'PE') : (config.country_code || 'CR'),
-  );
-  const isPe = activeCountry === 'PE';
+  const countryCode: 'CR' | 'PE' =
+    config.emitter_profile?.tenant?.country_code === 'PE' || config.country_code === 'PE'
+      ? 'PE'
+      : 'CR';
+  const isPe = countryCode === 'PE';
   const effectiveCurrency = isPe ? 'PEN' : 'CRC';
   const displayCur = isPe ? 'S/' : (currencySymbol || '₡');
   const paymentOptions = isPe ? PAYMENT_OPTIONS_PE : PAYMENT_OPTIONS_CR;
@@ -106,7 +110,7 @@ export default function FiscalCheckoutModal({
     return { base: totalAmount, tax: 0, label: 'IVA (0% Ley 8114)', baseLabel: 'Subtotal' };
   }, [isPe, totalAmount]);
 
-  const [docType, setDocType] = useState<'03' | '01'>('03');
+  const [docType, setDocType] = useState<'03' | '01'>(initialDocType || '03');
   const [idType, setIdType] = useState<string>(isPe ? '1' : '01');
   const [identification, setIdentification] = useState('');
   const [name, setName] = useState('');
@@ -118,7 +122,9 @@ export default function FiscalCheckoutModal({
   const [plate, setPlate] = useState('');
   const [conditionOfSale, setConditionOfSale] = useState<'01' | '02'>('01');
   const [creditDays, setCreditDays] = useState(15);
-  const [paymentMethod, setPaymentMethod] = useState('01');
+  const [paymentMethod, setPaymentMethod] = useState(initialPaymentMethod || '01');
+  const [orderReference, setOrderReference] = useState('');
+  const [cashReceived, setCashReceived] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -130,13 +136,19 @@ export default function FiscalCheckoutModal({
     printMsg?: string;
   } | null>(null);
 
+  const distinctPumps = useMemo(() => new Set(lines.map(l => l.pump_id)).size, [lines]);
+  const cashReceivedNum = parseFloat(cashReceived);
+  const hasCashInput = paymentMethod === '01' && conditionOfSale === '01' && cashReceived.trim() !== '' && Number.isFinite(cashReceivedNum);
+  const cashDiff = hasCashInput ? cashReceivedNum - totalAmount : 0;
+
   useEffect(() => {
-    if (countryLocked) {
-      setActiveCountry(syncedCountry as 'CR' | 'PE');
-    } else if (config.country_code) {
-      setActiveCountry(config.country_code);
+    if (open) {
+      if (initialDocType) setDocType(initialDocType);
+      if (initialPaymentMethod) setPaymentMethod(initialPaymentMethod);
+      setCashReceived('');
+      setOrderReference(`ORD-${lines[0]?.trx_id?.slice(-6) || Date.now().toString().slice(-6)}`);
     }
-  }, [countryLocked, syncedCountry, config.country_code]);
+  }, [open, initialDocType, initialPaymentMethod, lines]);
 
   useEffect(() => {
     if (isPe) {
@@ -145,7 +157,7 @@ export default function FiscalCheckoutModal({
       setIdType(identification.trim() ? inferCrIdType(identification) : '01');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeCountry, docType]);
+  }, [countryCode, docType]);
 
   if (!open) return null;
 
@@ -227,7 +239,7 @@ export default function FiscalCheckoutModal({
           id: 0,
           idempotency_key: refNumber,
           shift_id: shiftId || null,
-          country_code: activeCountry,
+          country_code: countryCode,
           environment: 'LOCAL',
           document_type: targetDocType,
           consecutive: refNumber,
@@ -304,7 +316,6 @@ export default function FiscalCheckoutModal({
 
       const res = await api.emitFiscalDocument({
         document_type: targetDocType,
-        country_code: activeCountry,
         lines: lines.map((l) => ({
           trx_id: l.trx_id,
           pump_id: l.pump_id,
@@ -472,27 +483,10 @@ export default function FiscalCheckoutModal({
             </div>
           )}
 
-          {/* Selector de país cuando no está fijado por perfil sincronizado */}
-          {!countryLocked && (
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveCountry('CR')}
-                className={`rounded-xl border py-1.5 text-[11px] font-bold cursor-pointer ${
-                  !isPe ? 'border-emerald-500 bg-emerald-600/20 text-emerald-200' : 'border-slate-700 bg-slate-800/60 text-slate-400'
-                }`}
-              >
-                🇨🇷 Costa Rica (Hacienda v4.4)
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveCountry('PE')}
-                className={`rounded-xl border py-1.5 text-[11px] font-bold cursor-pointer ${
-                  isPe ? 'border-rose-500 bg-rose-600/20 text-rose-200' : 'border-slate-700 bg-slate-800/60 text-slate-400'
-                }`}
-              >
-                🇵🇪 Perú (SUNAT UBL 2.1)
-              </button>
+          {distinctPumps > 1 && (
+            <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs font-bold text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              <span>Combinando despachos de {distinctPumps} caras distintas ({lines.length} líneas). Verifica el total antes de emitir.</span>
             </div>
           )}
 
@@ -501,13 +495,18 @@ export default function FiscalCheckoutModal({
             <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
               {lines.map((l) => (
                 <div key={l.trx_id} className="flex items-center justify-between text-[11px] text-slate-300">
-                  <span className="truncate">
+              <span className="truncate">
                     {l.pump_name} · {fuelShortLabel(l.fuel_type)} ({l.volume.toFixed(3)} {isPe ? 'GLL' : 'L'})
                   </span>
                   <span className="font-mono font-bold text-white">{displayCur}{l.amount.toFixed(2)}</span>
                 </div>
               ))}
             </div>
+            {promotionLabel && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-2.5 py-2 text-[11px] text-amber-200">
+                Promo asociada a la orden: <strong>{promotionLabel}</strong>. El total no cambia sin una regla fiscal configurada.
+              </div>
+            )}
             <div className="border-t border-slate-800 pt-1.5 grid grid-cols-3 gap-2 text-[10px]">
               <div>
                 <span className="text-slate-500 block">{taxPreview.baseLabel}</span>
@@ -540,7 +539,9 @@ export default function FiscalCheckoutModal({
           )}
 
           {/* Tipo de comprobante nominativo */}
-          <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label className="mb-1.5 block text-[10px] font-bold uppercase tracking-wider text-slate-400">Tipo de documento</label>
+            <div className="grid grid-cols-4 gap-2">
             <button
               type="button"
               onClick={() => setDocType('03')}
@@ -550,7 +551,8 @@ export default function FiscalCheckoutModal({
                   : 'border-slate-700 bg-slate-800/60 text-slate-400'
               }`}
             >
-              {isPe ? 'Boleta (03) con datos' : 'Tiquete (03) con datos'}
+              <span className="block text-sm font-black">TE</span>
+              <span className="text-[10px] font-normal">{isPe ? 'Boleta' : 'Tiquete'} · 03</span>
             </button>
             <button
               type="button"
@@ -561,8 +563,30 @@ export default function FiscalCheckoutModal({
                   : 'border-slate-700 bg-slate-800/60 text-slate-400'
               }`}
             >
-              Factura Electrónica (01)
+              <span className="block text-sm font-black">FE</span>
+              <span className="text-[10px] font-normal">Factura · 01</span>
             </button>
+            <button type="button" disabled className="cursor-not-allowed rounded-xl border border-slate-800 bg-slate-950/40 py-2 text-slate-600">
+              <span className="block text-sm font-black">NC</span>
+              <span className="text-[10px]">Desde documento</span>
+            </button>
+            <button type="button" disabled className="cursor-not-allowed rounded-xl border border-slate-800 bg-slate-950/40 py-2 text-slate-600">
+              <span className="block text-sm font-black">ND</span>
+              <span className="text-[10px]">Desde documento</span>
+            </button>
+            </div>
+            <p className="mt-1.5 text-[10px] text-slate-500">NC y ND se habilitan desde el documento emitido para conservar las reglas fiscales existentes.</p>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1.4fr]">
+            <div className="rounded-xl border border-blue-500/30 bg-blue-950/20 px-3 py-2">
+              <span className="block text-[10px] font-bold uppercase tracking-wider text-blue-300">Orden de cobro</span>
+              <span className="font-mono text-sm font-black text-white">{orderReference}</span>
+            </div>
+            <div className="rounded-xl border border-slate-700 bg-slate-800/60 px-3 py-2">
+              <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500">Origen</span>
+              <span className="text-xs font-semibold text-slate-300">{new Set(lines.map((line) => line.pump_id)).size === 1 ? `${lines[0]?.pump_name} · ventas seleccionadas` : 'Ventas agrupadas de varias caras'}</span>
+            </div>
           </div>
 
           {/* Tipo y número de identificación + lookup */}
@@ -669,20 +693,28 @@ export default function FiscalCheckoutModal({
             </div>
           )}
 
-          {/* Condición y medio de pago */}
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Medio de pago</label>
-              <select
-                value={paymentMethod}
-                onChange={(e) => setPaymentMethod(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white"
-              >
-                {paymentOptions.map((p) => (
-                  <option key={p.code} value={p.code}>{p.label}</option>
-                ))}
-              </select>
+          {/* Condición y medio de pago (1 toque) */}
+          <div className="space-y-2">
+            <label className="block text-[10px] font-bold uppercase text-slate-400">Medio de pago</label>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {paymentOptions.map((p) => (
+                <button
+                  key={p.code}
+                  type="button"
+                  onClick={() => setPaymentMethod(p.code)}
+                  className={`min-h-10 rounded-xl border px-2 text-xs font-bold cursor-pointer transition-colors ${
+                    paymentMethod === p.code
+                      ? 'border-emerald-500 bg-emerald-600/25 text-emerald-200'
+                      : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Condición de venta</label>
               <select
@@ -694,6 +726,27 @@ export default function FiscalCheckoutModal({
                 <option value="02">Crédito</option>
               </select>
             </div>
+            {paymentMethod === '01' && conditionOfSale === '01' && (
+              <div>
+                <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Recibe efectivo ({displayCur})</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={cashReceived}
+                    onChange={(e) => setCashReceived(e.target.value)}
+                    placeholder={totalAmount.toFixed(0)}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 font-mono text-xs font-bold text-white focus:border-emerald-500 focus:outline-none"
+                  />
+                  {hasCashInput && (
+                    <span className={`shrink-0 text-xs font-black font-mono ${cashDiff >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {cashDiff >= 0 ? `Vuelto ${displayCur}${cashDiff.toFixed(2)}` : `Falta ${displayCur}${Math.abs(cashDiff).toFixed(2)}`}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {conditionOfSale === '02' && (

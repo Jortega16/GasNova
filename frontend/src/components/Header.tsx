@@ -77,6 +77,7 @@ export default function Header({
   ];
 
   const navItems = allNavItems.filter(item => item.permission === null || can(item.permission));
+  const operatorMode = currentUser?.role === 'Operator';
 
   const getInitials = (name: string) =>
     name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase();
@@ -131,7 +132,7 @@ export default function Header({
         </div>
 
         {/* Search Bar */}
-        <div className="relative flex-1 max-w-md mx-0 lg:mx-8" id="search-container">
+        <div className={`relative flex-1 mx-0 lg:mx-8 ${operatorMode ? 'max-w-xl' : 'max-w-md'}`} id="search-container">
           <Search className="absolute left-3 top-2.5 h-4 w-4 text-[#87a0cd]" />
           <input
             type="text"
@@ -249,7 +250,7 @@ export default function Header({
       </div>
 
       {/* Tabs Navigation Bar */}
-      <div className="bg-[#0b284e] border-b border-[#1b365d] overflow-x-auto scrollbar-none scroll-smooth">
+      {!operatorMode && <div className="bg-[#0b284e] border-b border-[#1b365d] overflow-x-auto scrollbar-none scroll-smooth">
         <div className="flex px-4 min-w-[760px]" id="navigation-tabs-list">
           {navItems.map((item) => {
             const Icon = item.icon;
@@ -274,7 +275,7 @@ export default function Header({
             );
           })}
         </div>
-      </div>
+      </div>}
     </header>
   );
 }

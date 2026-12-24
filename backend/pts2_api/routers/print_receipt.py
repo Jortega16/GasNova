@@ -278,7 +278,7 @@ def _escpos_qr(data: str, module_size: int = 5, ec_level: int = 49) -> bytes:
 
 
 def _currency_display_symbol(currency: str, fallback: str = "$") -> str:
-    return {"PEN": "S/", "CRC": "¢", "USD": "$"}.get((currency or "").upper(), fallback)
+    return {"PEN": "S/", "CRC": "₡", "GTQ": "Q", "USD": "$"}.get((currency or "").upper(), fallback)
 
 
 def _payment_method_label(code: str, fallback: str = "") -> str:
