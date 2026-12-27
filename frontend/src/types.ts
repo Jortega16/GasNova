@@ -60,11 +60,17 @@ export interface TankState {
   id: string;
   name: string;
   fuelType: FuelType;
-  currentLevel: number; // in Gallons
-  maxCapacity: number; // in Gallons
+  currentLevel: number; // in display unit
+  maxCapacity: number; // in display unit
   recentDelivery: string; // e.g., "2024-05-25 (2000 Gal)"
   estDaysRemaining: number;
   status: 'OK' | 'Low Level Alert';
+  probeStatus?: 'Online' | 'Offline' | 'Error' | 'Unknown';
+  volumeSource?: 'atg_live' | 'last_valid_db' | 'manual' | 'none';
+  temperatureC?: number | null;
+  waterVolume?: number | null;
+  productHeightMm?: number | null;
+  lastReadingAt?: string | null;
 }
 
 export interface PriceConfig {
@@ -140,4 +146,5 @@ export interface UserProfile {
   avatar: string; // emoji or high contrast color or initials
   pin: string; // 4 digit passcode
   status: 'Active' | 'Inactive';
+  must_change_pin?: boolean;
 }

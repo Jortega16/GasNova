@@ -15,6 +15,7 @@ export interface StoredAuthUser {
   username: string;
   role: string;
   avatar?: string;
+  must_change_pin?: boolean;
 }
 
 export function getAuthToken(): string {

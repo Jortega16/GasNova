@@ -8,8 +8,9 @@ export interface LiveState {
   tanks: BackendTankMeasurement[] | null;
 }
 
-const FAST_POLL_MS = 2000;
-const WS_HEARTBEAT_POLL_MS = 10000;
+const FAST_POLL_MS = 1000;
+const WS_HEARTBEAT_POLL_MS = 5000;
+const WS_STALE_PUSH_MS = 3500;
 const WS_RECONNECT_BASE_MS = 1000;
 const WS_RECONNECT_MAX_MS = 15000;
 
@@ -54,6 +55,8 @@ export function useLiveState(
 ): LiveState {
   const [state, setState] = useState<LiveState>({ pumps: null, tanks: null });
   const [wsConnected, setWsConnected] = useState(false);
+  const [pushFresh, setPushFresh] = useState(false);
+  const lastPushAtRef = useRef<number>(0);
 
   const fetchNow = useCallback(async () => {
     const res = await api.getLiveState(pumpCount);
@@ -68,10 +71,22 @@ export function useLiveState(
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
 
-  // Polling: cadencia rápida sin WS, latido lento de respaldo con WS activo.
+  // Vigilar si el WS sigue entregando pushes frescos; si no, bajar al polling rápido de 1 s.
+  useEffect(() => {
+    if (!wsConnected) {
+      setPushFresh(false);
+      return;
+    }
+    const id = setInterval(() => {
+      setPushFresh(Date.now() - lastPushAtRef.current < WS_STALE_PUSH_MS);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [wsConnected]);
+
+  // Polling: 1 s si no hay WS o no llegan pushes recientes; 5 s de respaldo con push activo.
   useVisibilityPolling(
     () => { fetchNowRef.current(); },
-    wsConnected ? WS_HEARTBEAT_POLL_MS : FAST_POLL_MS,
+    wsConnected && pushFresh ? WS_HEARTBEAT_POLL_MS : FAST_POLL_MS,
     enabled,
   );
 
@@ -115,6 +130,8 @@ export function useLiveState(
                 : null;
 
             if (pushedPumps || pushedTanks) {
+              lastPushAtRef.current = Date.now();
+              setPushFresh(true);
               setState((prev) => {
                 let nextPumps = prev.pumps;
                 if (pushedPumps) {

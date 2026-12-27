@@ -14,6 +14,7 @@ import { api, printReceiptWindow, printFiscalReceiptWindow } from './api';
 import SimUniPumpPanel from './components/SimUniPumpPanel';
 import PosDashboardView from './components/PosDashboardView';
 import QuickSwitchModal from './components/QuickSwitchModal';
+import ForceChangePinModal from './components/ForceChangePinModal';
 import PreAuthDialog from './components/PreAuthDialog';
 import PumpConfigWizard from './components/PumpConfigWizard';
 import ShiftReceiptModal from './components/ShiftReceiptModal';
@@ -190,6 +191,7 @@ export default function App() {
         avatar: stored.avatar || '👤',
         pin: '',
         status: 'Active',
+        must_change_pin: Boolean(stored.must_change_pin),
       };
     }
     return null;
@@ -754,7 +756,7 @@ export default function App() {
     // venta (UploadPumpTransaction), refresca pendientes YA — no espera al
     // round-trip de /live/state ni al efecto derivado de más abajo.
     useCallback((reason: string) => {
-      if (reason === 'UploadPumpTransaction') {
+      if (reason === 'UploadPumpTransaction' || reason === 'EventReview') {
         refreshPendingFromDb();
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -793,17 +795,40 @@ export default function App() {
       }
     };
 
-    // Niveles de tanque (sin conversión Gal↔L: solo se muestra el valor del PTS)
+    // Niveles de tanque (nunca sobrescribir el último nivel válido con 0 de una sonda Offline)
     if (res.tanks) {
       setTanks(prev => prev.map(t => {
-        const matchId = t.id === 'T-01' ? 1 : t.id === 'T-02' ? 2 : t.id === 'T-03' ? 3 : 0;
+        const matchId = parseInt(t.id.replace(/\D/g, ''), 10) || 0;
         const meas: any = res.tanks?.find((m: any) => (m.Probe || m.probe || m.tank_id) === matchId);
-        const rawVol = meas ? (meas.ProductVolume ?? meas.product_volume ?? meas.volume) : undefined;
-        if (meas && rawVol !== undefined) {
-          const displayVol = parseFloat(litersToDisplay(rawVol, unitMeasure).toFixed(1));
-          return { ...t, currentLevel: displayVol, status: (displayVol / t.maxCapacity) < 0.15 ? 'Low Level Alert' : 'OK' };
+        if (!meas) return t;
+        const rawStatus = String(meas.Status ?? meas.status ?? '').trim().toLowerCase();
+        const rawDt = String(meas.DateTime ?? meas.date_time ?? '').trim();
+        const isOffline = rawStatus === 'offline' || rawStatus === 'error' || rawDt.startsWith('2000-00-00');
+        if (isOffline) {
+          return {
+            ...t,
+            probeStatus: rawStatus === 'error' ? 'Error' : 'Offline',
+          };
         }
-        return t;
+        const rawVol = meas.ProductVolume ?? meas.product_volume ?? meas.volume;
+        if (rawVol !== undefined && rawVol !== null) {
+          const displayVol = parseFloat(litersToDisplay(Number(rawVol), unitMeasure).toFixed(1));
+          const rawTemp = meas.Temperature ?? meas.temperature;
+          const rawWater = meas.WaterVolume ?? meas.water_volume;
+          const rawHeight = meas.ProductHeight ?? meas.product_level ?? meas.height;
+          return {
+            ...t,
+            currentLevel: displayVol,
+            probeStatus: 'Online',
+            volumeSource: 'atg_live',
+            temperatureC: rawTemp !== undefined ? Number(rawTemp) : t.temperatureC,
+            waterVolume: rawWater !== undefined ? Number(rawWater) : t.waterVolume,
+            productHeightMm: rawHeight !== undefined ? Number(rawHeight) : t.productHeightMm,
+            lastReadingAt: rawDt || t.lastReadingAt,
+            status: (displayVol / t.maxCapacity) < 0.15 ? 'Low Level Alert' : 'OK',
+          };
+        }
+        return { ...t, probeStatus: 'Online' };
       }));
     }
 
@@ -3079,7 +3104,17 @@ export default function App() {
 
     api.getUsers().then(res => {
       if (res.ok && res.data) {
-        setUsers(res.data);
+        const list = res.data;
+        setUsers(list);
+        setCurrentUser(prev => {
+          if (!prev) return prev;
+          const match = list.find(u => u.id === prev.id || u.username === prev.username);
+          if (!match) return prev;
+          return {
+            ...prev,
+            must_change_pin: Boolean(match.must_change_pin),
+          };
+        });
       }
     });
 
@@ -3144,7 +3179,15 @@ export default function App() {
 
   // User Management callbacks
   const handleAddUser = (newUser: Omit<UserProfile, 'id'>) => {
-    api.createUser(newUser).then(res => {
+    api.createUser({
+      username: newUser.username,
+      name: newUser.name,
+      role: newUser.role,
+      avatar: newUser.avatar,
+      pin: newUser.pin,
+      status: newUser.status,
+      must_change_pin: Boolean(newUser.must_change_pin),
+    }).then(res => {
       if (res.ok && res.data) {
         const createdUser: UserProfile = {
           id: res.data.id,
@@ -3152,8 +3195,9 @@ export default function App() {
           username: res.data.username,
           role: res.data.role as any,
           avatar: res.data.avatar || '👤',
-          pin: newUser.pin, // retain pin locally
-          status: res.data.status as any
+          pin: '', // backend stores hashed PIN only
+          status: res.data.status as any,
+          must_change_pin: Boolean(res.data.must_change_pin),
         };
         setUsers(prev => [...prev, createdUser]);
       } else {
@@ -3161,18 +3205,93 @@ export default function App() {
         const nextId = `U-${String(users.length + 1).padStart(2, '0')}`;
         const user: UserProfile = {
           id: nextId,
-          ...newUser
+          ...newUser,
+          must_change_pin: Boolean(newUser.must_change_pin),
         };
         setUsers(prev => [...prev, user]);
       }
     });
   };
 
-  const handleUpdateUser = (updatedUser: UserProfile) => {
-    setUsers(prev => prev.map(u => u.id === updatedUser.id ? updatedUser : u));
-    if (currentUser && currentUser.id === updatedUser.id) {
-      setCurrentUser(updatedUser);
+  const handleUpdateUser = async (updatedUser: UserProfile, newPin?: string): Promise<{ ok: boolean; error?: string }> => {
+    const res = await api.updateUser(updatedUser.id, {
+      name: updatedUser.name,
+      role: updatedUser.role,
+      avatar: updatedUser.avatar,
+      status: updatedUser.status,
+      must_change_pin: Boolean(updatedUser.must_change_pin),
+      ...(newPin ? { pin: newPin } : {}),
+    });
+    if (!res.ok || !res.data) {
+      return { ok: false, error: res.error || 'Error al actualizar el usuario.' };
     }
+    const saved: UserProfile = {
+      ...updatedUser,
+      name: res.data.name,
+      username: res.data.username,
+      role: res.data.role as UserProfile['role'],
+      avatar: res.data.avatar || updatedUser.avatar,
+      status: res.data.status as UserProfile['status'],
+      must_change_pin: Boolean(res.data.must_change_pin),
+      pin: '',
+    };
+    setUsers(prev => prev.map(u => u.id === saved.id ? saved : u));
+    if (currentUser && currentUser.id === saved.id) {
+      // No bloquear la sesión activa del administrador al actualizar su perfil;
+      // el cambio de PIN obligatorio aplicará en el próximo ingreso.
+      const nextCurrent: UserProfile = {
+        ...saved,
+        must_change_pin: currentUser.must_change_pin,
+      };
+      setCurrentUser(nextCurrent);
+      const token = getAuthToken();
+      if (token) {
+        setAuthSession(token, {
+          id: nextCurrent.id,
+          name: nextCurrent.name,
+          username: nextCurrent.username,
+          role: nextCurrent.role,
+          avatar: nextCurrent.avatar,
+          must_change_pin: nextCurrent.must_change_pin,
+        });
+      }
+    }
+    return { ok: true };
+  };
+
+  const handleChangeUserPin = async (
+    userId: string,
+    newPin: string,
+    mustChangePin: boolean,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const res = await api.adminChangeUserPin(userId, newPin, mustChangePin);
+    if (!res.ok || !res.data) {
+      return { ok: false, error: res.error || 'Error al cambiar el PIN.' };
+    }
+    const saved = res.data;
+    setUsers(prev => prev.map(u => u.id === userId ? {
+      ...u,
+      must_change_pin: Boolean(saved.must_change_pin),
+      pin: '',
+    } : u));
+    return { ok: true };
+  };
+
+  const handleToggleMustChangePin = async (
+    userId: string,
+    mustChangePin: boolean,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const res = await api.updateUser(userId, { must_change_pin: mustChangePin });
+    if (!res.ok || !res.data) {
+      return { ok: false, error: res.error || 'Error al actualizar la opción de cambio de PIN.' };
+    }
+    const saved = res.data;
+    // Solo actualizar la lista (no bloquear la sesión actual; aplicará en el próximo ingreso)
+    setUsers(prev => prev.map(u => u.id === userId ? {
+      ...u,
+      must_change_pin: Boolean(saved.must_change_pin),
+    } : u));
+    return { ok: true };
   };
 
   const handleDeleteUser = (userId: string) => {
@@ -4194,6 +4313,7 @@ export default function App() {
           <Suspense fallback={<TabFallback />}>
             <PriceConfigTab
               currencySymbol={currencySymbol}
+              unitMeasure={unitMeasure}
               prices={enrichedPrices}
               scheduledPrices={filteredScheduledPrices}
               onUpdatePrice={handleUpdatePrice}
@@ -4210,33 +4330,42 @@ export default function App() {
         const currentlyDispensingCount = dispensers.reduce((cnt, d) => {
           return cnt + d.nozzles.filter(n => n.status === 'Dispensing').length;
         }, 0);
+        const priceMap = prices.reduce<Record<string, number>>((acc, p) => {
+          acc[p.fuelType] = p.price;
+          return acc;
+        }, {});
         return (
           <Suspense fallback={<TabFallback />}>
             <ShiftReportTab
               shiftDetails={shiftDetails}
               transactions={transactions}
               alerts={alerts}
+              dispensers={dispensers}
+              tanks={tanks}
+              fuelPrices={prices}
               onAddNote={handleAddShiftNote}
               onCloseShift={openShiftCloseConfirm}
               isShiftClosing={isShiftClosing}
               activeDispensingCount={currentlyDispensingCount}
               currencySymbol={currencySymbol}
               unitMeasure={unitMeasure}
-              prices={{
-                'Regular Unleaded': prices.find(p => p.fuelType === 'Regular Unleaded')?.price || 4.19,
-                'Premium Unleaded': prices.find(p => p.fuelType === 'Premium Unleaded')?.price || 4.69,
-                'Diesel': prices.find(p => p.fuelType === 'Diesel')?.price || 4.49,
-              }}
+              prices={priceMap}
             />
           </Suspense>
         );
       }
 
-      case 'inventory':
+      case 'inventory': {
+        const realLowTanks = tanks.filter(
+          tank =>
+            tank.maxCapacity > 0 &&
+            (tank.currentLevel / tank.maxCapacity) < 0.15 &&
+            !(tank.probeStatus === 'Offline' && tank.currentLevel === 0),
+        );
         return (
           <div className="space-y-6">
             {/* Alerta de Tanque Bajo (Menos del 15% con animación de pulso) */}
-            {tanks.some(tank => (tank.currentLevel / tank.maxCapacity) < 0.15) && (
+            {realLowTanks.length > 0 && (
               <div className="bg-red-50 border-2 border-red-500 rounded-xl p-4 shadow-md flex flex-col md:flex-row items-center justify-between gap-4 animate-pulse-alert" id="tank-low-capacity-danger-alert">
                 <div className="flex items-center gap-3">
                   <span className="text-red-600 bg-red-100 p-2.5 rounded-full shrink-0 flex items-center justify-center">
@@ -4250,15 +4379,14 @@ export default function App() {
                       Los siguientes tanques de almacenamiento están por debajo del nivel de contingencia (15%):
                     </p>
                     <div className="flex flex-wrap gap-2 mt-2">
-                      {tanks
-                        .filter(tank => (tank.currentLevel / tank.maxCapacity) < 0.15)
+                      {realLowTanks
                         .map(tank => {
                           const pct = ((tank.currentLevel / tank.maxCapacity) * 100).toFixed(1);
                           return (
                             <div key={tank.id} className="bg-white border border-red-200 rounded px-2.5 py-1.5 text-slate-800 font-mono text-[10.5px] font-bold flex items-center gap-1.5 shadow-sm">
                               <span className="inline-block w-2 h-2 rounded-full bg-red-600 animate-ping" />
                               <span className="font-sans text-slate-500">{tank.name} ({tank.fuelType === 'Regular Unleaded' ? 'Regular' : tank.fuelType === 'Premium Unleaded' ? 'Súper' : tank.fuelType === 'Diesel' ? 'Diesel' : 'LPG'}):</span>
-                              <span className="text-red-700 font-extrabold">{tank.currentLevel.toLocaleString()} Gal ({pct}%)</span>
+                              <span className="text-red-700 font-extrabold">{tank.currentLevel.toLocaleString()} {unitMeasure === 'Galones' ? 'Gal' : 'L'} ({pct}%)</span>
                             </div>
                           );
                         })}
@@ -4268,17 +4396,16 @@ export default function App() {
 
                 {/* Action block to quickly refill */}
                 <div className="flex flex-wrap gap-1.5 shrink-0 self-end md:self-center">
-                  {tanks
-                    .filter(tank => (tank.currentLevel / tank.maxCapacity) < 0.15)
+                  {realLowTanks
                     .map(tank => (
                       <button
                         key={tank.id}
                         onClick={() => handleRefillTank(tank.id, 5000)}
                         className="bg-red-700 hover:bg-red-800 text-white font-sans font-bold text-[10px] uppercase px-3 py-1.5 rounded transition-all shadow-sm cursor-pointer flex items-center gap-1 hover:scale-105 active:scale-95"
-                        title={`Suministrar 5,000 Galones a ${tank.name}`}
+                        title={`Suministrar 5,000 a ${tank.name}`}
                       >
                         <RefreshCw className="w-3.5 h-3.5 text-white" />
-                        <span>Reabastecer {tank.name} (+5k Gal)</span>
+                        <span>Reabastecer {tank.name} (+5k)</span>
                       </button>
                     ))}
                 </div>
@@ -4291,10 +4418,13 @@ export default function App() {
                 onAddTank={handleAddTank}
                 setTanks={setTanks}
                 isSimulating={isSimulating}
+                unitMeasure={unitMeasure}
+                operatorName={currentUser?.name}
               />
             </Suspense>
           </div>
         );
+      }
 
       case 'users':
         return (
@@ -4304,6 +4434,8 @@ export default function App() {
               users={users}
               onAddUser={handleAddUser}
               onUpdateUser={handleUpdateUser}
+              onChangeUserPin={handleChangeUserPin}
+              onToggleMustChangePin={handleToggleMustChangePin}
               onDeleteUser={handleDeleteUser}
             />
           </Suspense>
@@ -4325,6 +4457,10 @@ export default function App() {
               themeMode={themeMode}
               setThemeMode={setThemeMode}
               dispensers={dispensers}
+              tanks={tanks}
+              shiftDetails={shiftDetails}
+              currencySymbol={currencySymbol}
+              unitMeasure={unitMeasure}
               setDispensers={(updater) => {
                 setDispensers(updater);
                 setPumpConfigLoaded(true);
@@ -4354,7 +4490,8 @@ export default function App() {
       <LoginScreen
         users={users}
         onLoginSuccess={(user) => {
-          setCurrentUser(user);
+          setUsers(prev => prev.map(u => u.id === user.id ? { ...u, must_change_pin: false } : u));
+          setCurrentUser({ ...user, must_change_pin: false });
           setActiveTab('dashboard');
         }}
       />
@@ -4457,12 +4594,24 @@ export default function App() {
           setQuickSwitchError('');
         }}
         onSwitchSuccess={(user) => {
-          setCurrentUser(user);
+          setUsers(prev => prev.map(u => u.id === user.id ? { ...u, must_change_pin: false } : u));
+          setCurrentUser({ ...user, must_change_pin: false });
           setPendingSwitchUser(null);
           setQuickSwitchPin('');
           setQuickSwitchError('');
         }}
       />
+
+      {currentUser.must_change_pin && (
+        <ForceChangePinModal
+          user={currentUser}
+          onChanged={(updatedUser) => {
+            setUsers(prev => prev.map(u => u.id === updatedUser.id ? { ...u, must_change_pin: false } : u));
+            setCurrentUser({ ...updatedUser, must_change_pin: false });
+          }}
+          onLogout={handleLogout}
+        />
+      )}
 
       <NozzleTransactionsModal
         selectedNozzleForTrx={selectedNozzleForTrx}

@@ -159,6 +159,72 @@ DEFAULT_FUEL_MAPPINGS_PE = [
     },
 ]
 
+HACIENDA_CR_PAYMENT_METHODS: list[dict[str, str]] = [
+    {"code": "01", "label": "Efectivo"},
+    {"code": "02", "label": "Tarjeta (débito / crédito)"},
+    {"code": "03", "label": "Cheque"},
+    {"code": "04", "label": "Transferencia – Depósito bancario"},
+    {"code": "05", "label": "Recaudado por terceros"},
+    {"code": "06", "label": "SINPE Móvil"},
+    {"code": "07", "label": "Plataforma Digital"},
+    {"code": "99", "label": "Otros"},
+]
+
+SUNAT_PE_PAYMENT_METHODS: list[dict[str, str]] = [
+    {"code": "008", "label": "Efectivo (sin obligación de medio de pago)", "orba_code": "01"},
+    {"code": "009", "label": "Efectivo (en los demás casos)", "orba_code": "01"},
+    {"code": "005", "label": "Tarjeta de débito", "orba_code": "02"},
+    {"code": "006", "label": "Tarjeta de crédito", "orba_code": "02"},
+    {"code": "003", "label": "Transferencia de fondos", "orba_code": "04"},
+    {"code": "001", "label": "Depósito en cuenta", "orba_code": "04"},
+    {"code": "007", "label": "Cheques", "orba_code": "03"},
+    {"code": "002", "label": "Giro", "orba_code": "04"},
+    {"code": "999", "label": "Otros / Billetera digital (Yape / Plin)", "orba_code": "04"},
+]
+
+SUNAT_TO_ORBA_PAYMENT_CODE: dict[str, str] = {
+    item["code"]: item["orba_code"] for item in SUNAT_PE_PAYMENT_METHODS
+}
+
+VALID_CR_PAYMENT_CODES = {item["code"] for item in HACIENDA_CR_PAYMENT_METHODS}
+VALID_PE_PAYMENT_CODES = {item["code"] for item in SUNAT_PE_PAYMENT_METHODS}
+
+DEFAULT_POS_PAYMENT_METHODS: list[dict[str, Any]] = [
+    {
+        "id": "pm-card",
+        "name": "Tarjeta",
+        "short_label": "TARJETA",
+        "hacienda_code": "02",
+        "sunat_code": "006",
+        "category": "card",
+        "enabled": True,
+        "is_default": True,
+        "sort_order": 0,
+    },
+    {
+        "id": "pm-cash",
+        "name": "Efectivo",
+        "short_label": "EFECTIVO",
+        "hacienda_code": "01",
+        "sunat_code": "008",
+        "category": "cash",
+        "enabled": True,
+        "is_default": False,
+        "sort_order": 1,
+    },
+    {
+        "id": "pm-sinpe",
+        "name": "SINPE Móvil",
+        "short_label": "SINPE",
+        "hacienda_code": "06",
+        "sunat_code": "999",
+        "category": "transfer",
+        "enabled": True,
+        "is_default": False,
+        "sort_order": 2,
+    },
+]
+
 PAYMENT_LABEL_TO_CODE = {
     "cash": "01",
     "efectivo": "01",
@@ -169,7 +235,11 @@ PAYMENT_LABEL_TO_CODE = {
     "cheque": "03",
     "transfer": "04",
     "transferencia": "04",
-    "sinpe": "04",
+    "sinpe": "06",
+    "sinpe movil": "06",
+    "sinpe móvil": "06",
+    "yape": "04",
+    "plin": "04",
     "deposit": "04",
     "credit": "01",
     "credito": "01",
@@ -523,12 +593,141 @@ class OrbaClient:
         return body.get("data") or body
 
 
+def get_pos_payment_methods(db: Session) -> list[dict[str, Any]]:
+    row = db.query(SystemSetting).filter(SystemSetting.key == "pos_payment_methods").first()
+    if row and row.value:
+        try:
+            parsed = json.loads(row.value)
+            if isinstance(parsed, list) and len(parsed) > 0:
+                cleaned: list[dict[str, Any]] = []
+                for idx, item in enumerate(parsed):
+                    if not isinstance(item, dict):
+                        continue
+                    h_code = str(item.get("hacienda_code") or "01").strip()
+                    s_code = str(item.get("sunat_code") or "008").strip()
+                    cat = str(item.get("category") or "other").strip().lower()
+                    if cat not in ("cash", "card", "transfer", "other"):
+                        cat = "other"
+                    name = str(item.get("name") or "").strip()
+                    if not name:
+                        continue
+                    cleaned.append({
+                        "id": str(item.get("id") or f"pm-{idx + 1}").strip(),
+                        "name": name,
+                        "short_label": str(item.get("short_label") or name[:14]).strip().upper(),
+                        "hacienda_code": h_code if h_code in VALID_CR_PAYMENT_CODES else "99",
+                        "sunat_code": s_code if s_code in VALID_PE_PAYMENT_CODES else "999",
+                        "category": cat,
+                        "enabled": bool(item.get("enabled", True)),
+                        "is_default": bool(item.get("is_default", False)),
+                        "sort_order": int(item.get("sort_order", idx)),
+                    })
+                if cleaned:
+                    cleaned.sort(key=lambda x: x["sort_order"])
+                    return cleaned
+        except Exception as exc:
+            logger.warning("No se pudo parsear pos_payment_methods: %s", exc)
+    return [dict(item) for item in DEFAULT_POS_PAYMENT_METHODS]
+
+
+def save_pos_payment_methods(db: Session, methods: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    default_assigned = False
+    for idx, item in enumerate(methods):
+        name = str(item.get("name") or "").strip()
+        short_label = str(item.get("short_label") or name[:14]).strip().upper()
+        h_code = str(item.get("hacienda_code") or "01").strip()
+        s_code = str(item.get("sunat_code") or "008").strip()
+        cat = str(item.get("category") or "other").strip().lower()
+        enabled = bool(item.get("enabled", True))
+        is_default = bool(item.get("is_default", False)) and enabled and not default_assigned
+        if is_default:
+            default_assigned = True
+        normalized.append({
+            "id": str(item.get("id") or f"pm-{idx + 1}").strip(),
+            "name": name,
+            "short_label": short_label,
+            "hacienda_code": h_code,
+            "sunat_code": s_code,
+            "category": cat,
+            "enabled": enabled,
+            "is_default": is_default,
+            "sort_order": idx,
+        })
+    if not default_assigned:
+        for row in normalized:
+            if row["enabled"]:
+                row["is_default"] = True
+                break
+    upsert_system_setting(db, "pos_payment_methods", json.dumps(normalized, ensure_ascii=False))
+    db.commit()
+    return normalized
+
+
 def _infer_payment_code(payment_method: str | None, payment_label: str | None) -> str:
     pm = (payment_method or "").strip()
+    if pm in SUNAT_TO_ORBA_PAYMENT_CODE:
+        return SUNAT_TO_ORBA_PAYMENT_CODE[pm]
     if len(pm) == 2 and pm.isdigit():
         return pm
     lbl = (payment_label or payment_method or "").strip().lower()
     return PAYMENT_LABEL_TO_CODE.get(lbl, "01")
+
+
+def sanitize_extra_fields(extra_fields: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    """Normaliza pares etiqueta/valor adicionales (máx. 12 entradas)."""
+    if not extra_fields:
+        return []
+    cleaned: list[dict[str, str]] = []
+    for item in extra_fields:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()[:60]
+        value = str(item.get("value") or "").strip()[:200]
+        if label and value:
+            cleaned.append({"label": label, "value": value})
+        if len(cleaned) >= 12:
+            break
+    return cleaned
+
+
+def _extract_plate_from_extra_fields(extra_fields: list[dict[str, str]]) -> str:
+    for item in extra_fields:
+        lbl = item["label"].strip().lower().replace("í", "i")
+        if lbl in ("placa", "matricula", "placa / matricula", "placa/matricula"):
+            return item["value"].strip().upper()[:32]
+    return ""
+
+
+def _has_dispensed_field(extra_fields: list[dict[str, str]]) -> bool:
+    for item in extra_fields:
+        lbl = item["label"].strip().lower()
+        if lbl in ("hora despacho", "fecha despacho", "hora de despacho", "fecha de despacho", "despacho"):
+            return True
+    return False
+
+
+def format_observations(
+    notes: str = "",
+    extra_fields: list[dict[str, str]] | None = None,
+    vehicle_plate: str = "",
+    dispensed_at: str = "",
+) -> str:
+    """Consolida campos adicionales, hora de despacho y notas libres en observaciones (máx. 500 chars)."""
+    cleaned = sanitize_extra_fields(extra_fields)
+    parts: list[str] = []
+    dispensed_clean = str(dispensed_at or "").strip()
+    if dispensed_clean and not _has_dispensed_field(cleaned):
+        parts.append(f"Hora despacho: {dispensed_clean}")
+    plate = (vehicle_plate or "").strip().upper()
+    if plate and not _extract_plate_from_extra_fields(cleaned):
+        parts.append(f"Placa: {plate}")
+    for item in cleaned:
+        parts.append(f"{item['label']}: {item['value']}")
+    clean_notes = str(notes or "").strip()
+    if clean_notes:
+        parts.append(clean_notes)
+    return " | ".join(parts)[:500]
 
 
 def build_orba_payload(
@@ -545,6 +744,9 @@ def build_orba_payload(
     payment_method: str = "01",
     payment_label: str = "",
     vehicle_plate: str = "",
+    dispensed_at: str = "",
+    notes: str = "",
+    extra_fields: list[dict[str, Any]] | None = None,
     idempotency_key: str = "",
     reference: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -557,6 +759,10 @@ def build_orba_payload(
     rec_email = str(rec.get("email") or "").strip()
     rec_phone = str(rec.get("phone") or "").strip()
     rec_address = str(rec.get("address") or "").strip()
+    rec_province = str(rec.get("province") or "").strip()
+    rec_canton = str(rec.get("canton") or "").strip()
+    rec_district = str(rec.get("district") or "").strip()
+    rec_otras_senas = str(rec.get("otras_senas") or "").strip()
     rec_activity = str(rec.get("activity_code") or "").strip()
 
     if is_pe:
@@ -583,7 +789,10 @@ def build_orba_payload(
     total_igv = Decimal("0")
     total_venta = Decimal("0")
 
-    plate = (vehicle_plate or "").strip().upper()
+    cleaned_extras = sanitize_extra_fields(extra_fields)
+    plate = (vehicle_plate or "").strip().upper() or _extract_plate_from_extra_fields(cleaned_extras)
+    dispensed_clean = str(dispensed_at or "").strip()[:80]
+    obs_text = format_observations(notes, cleaned_extras, dispensed_at=dispensed_clean)
 
     for line in lines:
         fuel_type = str(line.get("fuel_type") or "Regular Unleaded")
@@ -662,6 +871,23 @@ def build_orba_payload(
         },
         "detalle": detalle,
     }
+    if not is_pe:
+        if rec_province:
+            payload["cliente"]["provincia"] = rec_province
+        if rec_canton:
+            payload["cliente"]["canton"] = rec_canton
+        if rec_district:
+            payload["cliente"]["distrito"] = rec_district
+        if rec_otras_senas:
+            payload["cliente"]["otrasSenas"] = rec_otras_senas
+    otros_items = [{"etiqueta": f["label"], "valor": f["value"]} for f in cleaned_extras]
+    if dispensed_clean and not _has_dispensed_field(cleaned_extras):
+        otros_items.insert(0, {"etiqueta": "Hora despacho", "valor": dispensed_clean})
+    if obs_text:
+        payload["observaciones"] = obs_text
+        payload["notas"] = obs_text
+    if otros_items:
+        payload["otros"] = otros_items
     if idempotency_key:
         payload["externalReference"] = idempotency_key
     if reference:
@@ -694,6 +920,9 @@ def build_orba_v2_payload(
     payment_method: str = "01",
     payment_label: str = "",
     vehicle_plate: str = "",
+    dispensed_at: str = "",
+    notes: str = "",
+    extra_fields: list[dict[str, Any]] | None = None,
     idempotency_key: str = "",
     emitter_profile: dict[str, Any] | None = None,
     reference: list[dict[str, Any]] | dict[str, Any] | None = None,
@@ -709,6 +938,10 @@ def build_orba_v2_payload(
     rec_email = str(rec.get("email") or "").strip()
     rec_phone = str(rec.get("phone") or "").strip()
     rec_address = str(rec.get("address") or "").strip()
+    rec_province = str(rec.get("province") or "").strip()
+    rec_canton = str(rec.get("canton") or "").strip()
+    rec_district = str(rec.get("district") or "").strip()
+    rec_otras_senas = str(rec.get("otras_senas") or "").strip()
     rec_activity = str(rec.get("activity_code") or "").strip()
 
     if not is_pe and v2_doc_type == "TE" and (not rec_id or rec_id == "00000000"):
@@ -736,6 +969,15 @@ def build_orba_v2_payload(
             "economic_activity_code": rec_activity,
             "address": rec_address,
         }
+    if not is_pe:
+        if rec_province:
+            rec_payload["province"] = rec_province
+        if rec_canton:
+            rec_payload["canton"] = rec_canton
+        if rec_district:
+            rec_payload["district"] = rec_district
+        if rec_otras_senas:
+            rec_payload["otras_senas"] = rec_otras_senas
 
     items: list[dict[str, Any]] = []
     for idx, line in enumerate(lines, start=1):
@@ -782,9 +1024,11 @@ def build_orba_v2_payload(
             fiscal_data["branch_id"] = branch_id
         if terminal_id is not None:
             fiscal_data["terminal_id"] = terminal_id
-    plate = (vehicle_plate or "").strip().upper()
-    if plate:
-        fiscal_data["notes"] = f"Placa: {plate}"
+    cleaned_extras = sanitize_extra_fields(extra_fields)
+    plate = (vehicle_plate or "").strip().upper() or _extract_plate_from_extra_fields(cleaned_extras)
+    obs_text = format_observations(notes, cleaned_extras, vehicle_plate=plate, dispensed_at=dispensed_at)
+    if obs_text:
+        fiscal_data["notes"] = obs_text
 
     refs: list[dict[str, Any]] = []
     if isinstance(reference, list):

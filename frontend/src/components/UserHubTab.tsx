@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { UserProfile, UserRole } from '../types';
 import { PERMISSION_GROUPS, PERMISSION_LABELS, can, ALL_ROLES } from '../permissions';
 import {
@@ -7,6 +7,7 @@ import {
   Edit2,
   Trash2,
   Key,
+  KeyRound,
   Eye,
   EyeOff,
   ShieldCheck,
@@ -17,11 +18,18 @@ import {
   Info
 } from 'lucide-react';
 
+interface ActionResult {
+  ok: boolean;
+  error?: string;
+}
+
 interface UserHubTabProps {
   currentUser: UserProfile | null;
   users: UserProfile[];
   onAddUser: (u: Omit<UserProfile, 'id'>) => void;
-  onUpdateUser: (u: UserProfile) => void;
+  onUpdateUser: (u: UserProfile, newPin?: string) => Promise<ActionResult>;
+  onChangeUserPin: (userId: string, newPin: string, mustChangePin: boolean) => Promise<ActionResult>;
+  onToggleMustChangePin: (userId: string, mustChangePin: boolean) => Promise<ActionResult>;
   onDeleteUser: (userId: string) => void;
 }
 
@@ -36,16 +44,33 @@ export default function UserHubTab({
   currentUser, 
   users, 
   onAddUser, 
-  onUpdateUser, 
+  onUpdateUser,
+  onChangeUserPin,
+  onToggleMustChangePin,
   onDeleteUser 
 }: UserHubTabProps) {
   
   // Local states for management forms
   const [isAdding, setIsAdding] = useState(false);
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
-  
-  // Show/Hide PIN states per user id
-  const [visiblePins, setVisiblePins] = useState<Record<string, boolean>>({});
+  const passwordCardRef = useRef<HTMLDivElement>(null);
+
+  // Dedicated password / PIN change section state
+  const [pwdUserId, setPwdUserId] = useState<string>(() => users[0]?.id || '');
+  const [pwdNewPin, setPwdNewPin] = useState('');
+  const [pwdConfirmPin, setPwdConfirmPin] = useState('');
+  const [pwdShowDigits, setPwdShowDigits] = useState(false);
+  const [pwdMustChange, setPwdMustChange] = useState(false);
+  const [pwdSaving, setPwdSaving] = useState(false);
+  const [pwdFeedback, setPwdFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+  const [togglingUserId, setTogglingUserId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!users.length) return;
+    if (!pwdUserId || !users.some(u => u.id === pwdUserId)) {
+      setPwdUserId(users[0].id);
+    }
+  }, [users, pwdUserId]);
 
   // Form states
   const [username, setUsername] = useState('');
@@ -54,6 +79,7 @@ export default function UserHubTab({
   const [avatar, setAvatar] = useState('👨‍🔧');
   const [pin, setPin] = useState('');
   const [status, setStatus] = useState<'Active' | 'Inactive'>('Active');
+  const [mustChangePin, setMustChangePin] = useState(false);
   const [formError, setFormError] = useState('');
 
   // Edits local state copy
@@ -62,6 +88,8 @@ export default function UserHubTab({
   const [editAvatar, setEditAvatar] = useState('👨‍🔧');
   const [editPin, setEditPin] = useState('');
   const [editStatus, setEditStatus] = useState<'Active' | 'Inactive'>('Active');
+  const [editMustChangePin, setEditMustChangePin] = useState(false);
+  const [editError, setEditError] = useState('');
 
   // Static list of emojis for avatars
   const avatarPresets = ['👨‍🔧', '👩‍🔬', '👨‍💼', '👩‍💼', '🛡️', '⚡', '⛽', '🌟', '👤', '🔧'];
@@ -69,8 +97,70 @@ export default function UserHubTab({
   // Check permissions: Only Admin or Manager can modify users
   const isAuthorized = currentUser?.role === 'Admin' || currentUser?.role === 'Manager';
 
-  const togglePinVisibility = (id: string) => {
-    setVisiblePins(prev => ({ ...prev, [id]: !prev[id] }));
+  const openPasswordSectionForUser = (user: UserProfile) => {
+    setPwdUserId(user.id);
+    setPwdNewPin('');
+    setPwdConfirmPin('');
+    setPwdMustChange(Boolean(user.must_change_pin));
+    setPwdFeedback(null);
+    passwordCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const handlePasswordResetSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdFeedback(null);
+
+    if (!pwdUserId) {
+      setPwdFeedback({ type: 'error', text: 'Seleccione un usuario.' });
+      return;
+    }
+    if (!/^\d{4}$/.test(pwdNewPin)) {
+      setPwdFeedback({ type: 'error', text: 'El nuevo PIN debe tener exactamente 4 dígitos numéricos.' });
+      return;
+    }
+    if (pwdNewPin !== pwdConfirmPin) {
+      setPwdFeedback({ type: 'error', text: 'La confirmación no coincide con el nuevo PIN.' });
+      return;
+    }
+
+    setPwdSaving(true);
+    try {
+      const targetUser = users.find(u => u.id === pwdUserId);
+      const res = await onChangeUserPin(pwdUserId, pwdNewPin, pwdMustChange);
+      if (res.ok) {
+        setPwdNewPin('');
+        setPwdConfirmPin('');
+        setPwdFeedback({
+          type: 'ok',
+          text: pwdMustChange
+            ? `PIN actualizado para ${targetUser?.name || 'el usuario'}. Se le solicitará cambiarlo en su próximo ingreso.`
+            : `PIN actualizado para ${targetUser?.name || 'el usuario'}. Podrá ingresar con este PIN sin cambio obligatorio.`,
+        });
+      } else {
+        setPwdFeedback({
+          type: 'error',
+          text: res.error?.replace(/^API error \(\d+\):\s*/, '') || 'No se pudo actualizar el PIN.',
+        });
+      }
+    } finally {
+      setPwdSaving(false);
+    }
+  };
+
+  const handleToggleMustChangeRow = async (user: UserProfile, checked: boolean) => {
+    setTogglingUserId(user.id);
+    setPwdFeedback(null);
+    try {
+      const res = await onToggleMustChangePin(user.id, checked);
+      if (!res.ok) {
+        setPwdFeedback({
+          type: 'error',
+          text: res.error?.replace(/^API error \(\d+\):\s*/, '') || 'No se pudo actualizar la preferencia de cambio de PIN.',
+        });
+      }
+    } finally {
+      setTogglingUserId(null);
+    }
   };
 
   const handleCreateSubmit = (e: React.FormEvent) => {
@@ -92,7 +182,8 @@ export default function UserHubTab({
       role,
       avatar,
       pin,
-      status
+      status,
+      must_change_pin: mustChangePin,
     });
 
     // Reset Form
@@ -102,6 +193,7 @@ export default function UserHubTab({
     setAvatar('👨‍🔧');
     setPin('');
     setStatus('Active');
+    setMustChangePin(false);
     setIsAdding(false);
   };
 
@@ -110,24 +202,40 @@ export default function UserHubTab({
     setEditName(user.name);
     setEditRole(user.role);
     setEditAvatar(user.avatar);
-    setEditPin(user.pin);
+    setEditPin('');
     setEditStatus(user.status);
+    setEditMustChangePin(Boolean(user.must_change_pin));
+    setEditError('');
   };
 
-  const handleEditSave = (user: UserProfile) => {
-    if (!editName.trim()) return alert('El nombre completo es requerido.');
-    if (!/^\d{4}$/.test(editPin)) return alert('El PIN de seguridad debe tener exactamente 4 números.');
+  const handleEditSave = async (user: UserProfile) => {
+    setEditError('');
+    if (!editName.trim()) {
+      setEditError('El nombre completo es requerido.');
+      return;
+    }
+    if (editPin && !/^\d{4}$/.test(editPin)) {
+      setEditError('El PIN de seguridad debe tener exactamente 4 números.');
+      return;
+    }
 
-    onUpdateUser({
-      ...user,
-      name: editName.trim(),
-      role: editRole,
-      avatar: editAvatar,
-      pin: editPin,
-      status: editStatus
-    });
-
-    setEditingUserId(null);
+    const res = await onUpdateUser(
+      {
+        ...user,
+        name: editName.trim(),
+        role: editRole,
+        avatar: editAvatar,
+        status: editStatus,
+        must_change_pin: editMustChangePin,
+      },
+      editPin || undefined,
+    );
+    if (res.ok) {
+      setEditingUserId(null);
+      setEditPin('');
+    } else {
+      setEditError(res.error?.replace(/^API error \(\d+\):\s*/, '') || 'No se pudieron guardar los cambios.');
+    }
   };
 
   // Matrix roles definition
@@ -321,6 +429,25 @@ export default function UserHubTab({
                   </div>
                 </div>
 
+                <div className="md:col-span-2">
+                  <label className="flex items-start gap-2.5 cursor-pointer rounded-xl border border-amber-200 bg-amber-50/60 p-3">
+                    <input
+                      type="checkbox"
+                      checked={mustChangePin}
+                      onChange={(e) => setMustChangePin(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-[#1b365d] cursor-pointer"
+                    />
+                    <div className="text-xs font-sans">
+                      <span className="font-bold text-slate-800 block">
+                        Solicitar cambio de PIN en el primer ingreso
+                      </span>
+                      <span className="text-[11px] text-slate-600">
+                        Si permanece desmarcado, el usuario ingresará directamente con este PIN. Si lo marca, deberá crear uno propio al acceder.
+                      </span>
+                    </div>
+                  </label>
+                </div>
+
                 <div className="md:col-span-2 pt-2 flex items-center justify-end gap-3">
                   <button
                     type="button"
@@ -340,6 +467,140 @@ export default function UserHubTab({
             </div>
           )}
 
+          {/* Dedicated Password / PIN Management Section */}
+          {isAuthorized && (
+            <div
+              ref={passwordCardRef}
+              className="bg-white rounded-xl shadow border border-neutral-300 overflow-hidden"
+              id="password-management-card"
+            >
+              <div className="px-5 py-4 border-b border-neutral-200 bg-slate-50 flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-sans font-extrabold text-sm text-slate-800 flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-[#1b365d]" />
+                    Cambio de Contraseñas (PIN) y Primer Ingreso
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Asigne un nuevo PIN de 4 dígitos y defina si el usuario deberá cambiarlo por uno propio al iniciar sesión.
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={handlePasswordResetSubmit} className="p-5 space-y-4">
+                {pwdFeedback && (
+                  <div
+                    className={`p-3 rounded-lg text-xs font-sans border ${
+                      pwdFeedback.type === 'ok'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-red-50 border-red-200 text-red-700'
+                    }`}
+                  >
+                    {pwdFeedback.type === 'ok' ? '✓ ' : '⚠️ '}
+                    {pwdFeedback.text}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+                  <div className="md:col-span-5">
+                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+                      Usuario
+                    </label>
+                    <select
+                      value={pwdUserId}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setPwdUserId(nextId);
+                        const match = users.find(u => u.id === nextId);
+                        if (match) setPwdMustChange(Boolean(match.must_change_pin));
+                        setPwdFeedback(null);
+                      }}
+                      className="w-full bg-slate-50 border border-neutral-300 rounded-lg p-2 text-sm font-sans focus:outline-none focus:ring-2 focus:ring-[#1b365d] cursor-pointer"
+                    >
+                      {users.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.avatar || '👤'} {u.name} (@{u.username} · {roleTranslations[u.role] || u.role})
+                          {u.must_change_pin ? ' [Cambio pendiente]' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-3">
+                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+                      Nuevo PIN (4 dígitos)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={pwdShowDigits ? 'text' : 'password'}
+                        inputMode="numeric"
+                        maxLength={4}
+                        value={pwdNewPin}
+                        onChange={(e) => setPwdNewPin(e.target.value.replace(/\D/g, ''))}
+                        placeholder="••••"
+                        className="w-full bg-slate-50 border border-neutral-300 rounded-lg p-2 pr-8 text-sm tracking-widest text-center font-mono focus:outline-none focus:ring-2 focus:ring-[#1b365d]"
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setPwdShowDigits((prev) => !prev)}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        title={pwdShowDigits ? 'Ocultar PIN' : 'Mostrar PIN'}
+                      >
+                        {pwdShowDigits ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="md:col-span-4">
+                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+                      Confirmar Nuevo PIN
+                    </label>
+                    <input
+                      type={pwdShowDigits ? 'text' : 'password'}
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={pwdConfirmPin}
+                      onChange={(e) => setPwdConfirmPin(e.target.value.replace(/\D/g, ''))}
+                      placeholder="••••"
+                      className="w-full bg-slate-50 border border-neutral-300 rounded-lg p-2 text-sm tracking-widest text-center font-mono focus:outline-none focus:ring-2 focus:ring-[#1b365d]"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-1">
+                  <label className="flex items-start gap-2.5 cursor-pointer rounded-xl border border-neutral-200 bg-slate-50 px-3 py-2.5 flex-1">
+                    <input
+                      type="checkbox"
+                      checked={pwdMustChange}
+                      onChange={(e) => setPwdMustChange(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-[#1b365d] cursor-pointer"
+                      id="chk-force-pin-change"
+                    />
+                    <div className="text-xs font-sans">
+                      <span className="font-bold text-slate-800 block">
+                        Solicitar cambio de contraseña (PIN) en el próximo ingreso
+                      </span>
+                      <span className="text-[11px] text-slate-500">
+                        Si permanece desmarcado, el usuario ingresará normalmente con el PIN asignado. Si lo marca, la próxima vez que acceda deberá crear un PIN propio antes de entrar.
+                      </span>
+                    </div>
+                  </label>
+
+                  <button
+                    type="submit"
+                    disabled={pwdSaving}
+                    className="bg-[#1b365d] hover:bg-[#132a4e] disabled:opacity-60 text-white font-sans font-bold text-xs py-2.5 px-5 rounded-xl shadow flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                    id="btn-save-user-pin"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    <span>{pwdSaving ? 'Guardando...' : 'Guardar nueva contraseña (PIN)'}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
           {/* Core Table listing all operators */}
           <div className="bg-white rounded-xl shadow border border-neutral-300 overflow-hidden" id="users-directory-table-card">
             <div className="px-5 py-4 border-b border-neutral-200 bg-slate-50 flex items-center justify-between">
@@ -352,6 +613,12 @@ export default function UserHubTab({
               </span>
             </div>
 
+            {editError && (
+              <div className="mx-5 mt-3 p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg text-xs font-sans">
+                ⚠️ {editError}
+              </div>
+            )}
+
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm border-collapse" id="users-master-table">
                 <thead>
@@ -360,6 +627,7 @@ export default function UserHubTab({
                     <th className="px-4 py-3">Nombre Completo / Usuario</th>
                     <th className="px-4 py-3">Rol Asignado</th>
                     <th className="px-4 py-3 text-center">PIN Acceso</th>
+                    <th className="px-4 py-3 text-center">Cambio al ingresar</th>
                     <th className="px-4 py-3 text-center">Estado</th>
                     <th className="px-4 py-3 text-right">Acciones</th>
                   </tr>
@@ -456,28 +724,74 @@ export default function UserHubTab({
                         <td className="px-4 py-3 text-center font-mono">
                           {isEditing ? (
                             <input 
-                              type="text"
+                              type="password"
+                              inputMode="numeric"
                               maxLength={4}
+                              placeholder="Mantener"
                               value={editPin}
                               onChange={(e) => setEditPin(e.target.value.replace(/\D/g, ''))}
-                              className="border border-neutral-300 rounded p-1 text-xs w-16 text-center font-mono"
+                              className="border border-neutral-300 rounded p-1 text-xs w-20 text-center font-mono"
+                              title="Dejar en blanco para conservar el PIN actual"
                             />
                           ) : (
-                            <div className="flex items-center justify-center gap-1 bg-slate-50 border border-neutral-200 rounded px-2 py-1 max-w-[90px] mx-auto">
-                              <span className="text-xs font-extrabold text-slate-700 tracking-widest">
-                                {isAuthorized 
-                                  ? (visiblePins[user.id] ? user.pin : '••••') 
-                                  : '••••'}
+                            <div className="flex items-center justify-center gap-1.5">
+                              <span className="text-[11px] font-bold text-slate-600 bg-slate-100 border border-neutral-200 rounded px-2 py-0.5 whitespace-nowrap">
+                                •••• Cifrado
                               </span>
                               {isAuthorized && (
                                 <button
-                                  onClick={() => togglePinVisibility(user.id)}
-                                  className="text-slate-400 hover:text-slate-600 cursor-pointer shrink-0"
+                                  type="button"
+                                  onClick={() => openPasswordSectionForUser(user)}
+                                  className="text-[#1b365d] hover:bg-blue-50 p-1 rounded transition-colors cursor-pointer shrink-0"
+                                  title="Cambiar contraseña (PIN)"
                                 >
-                                  {visiblePins[user.id] ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                  <KeyRound className="w-3.5 h-3.5" />
                                 </button>
                               )}
                             </div>
+                          )}
+                        </td>
+
+                        {/* Force Change on Next Login Column */}
+                        <td className="px-4 py-3 text-center">
+                          {isEditing ? (
+                            <label className="inline-flex items-center gap-1.5 text-[11px] font-sans font-semibold text-slate-700 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={editMustChangePin}
+                                onChange={(e) => setEditMustChangePin(e.target.checked)}
+                                className="h-4 w-4 accent-[#1b365d] cursor-pointer"
+                              />
+                              <span>{editMustChangePin ? 'Sí' : 'No'}</span>
+                            </label>
+                          ) : (
+                            <label
+                              className={`inline-flex items-center gap-1.5 text-[11px] font-sans font-semibold ${
+                                isAuthorized ? 'cursor-pointer' : 'cursor-not-allowed opacity-70'
+                              }`}
+                              title={
+                                isAuthorized
+                                  ? 'Marcar para exigir cambio de PIN en el próximo ingreso'
+                                  : 'Requiere rol Administrador o Gerente'
+                              }
+                            >
+                              <input
+                                type="checkbox"
+                                checked={Boolean(user.must_change_pin)}
+                                disabled={!isAuthorized || togglingUserId === user.id}
+                                onChange={(e) => handleToggleMustChangeRow(user, e.target.checked)}
+                                className="h-4 w-4 accent-amber-600 cursor-pointer disabled:cursor-not-allowed"
+                              />
+                              <span
+                                className={
+                                  user.must_change_pin
+                                    ? 'text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded text-[10px]'
+                                    : 'text-slate-400 text-[10px]'
+                                }
+                              >
+                                {user.must_change_pin ? 'Pendiente' : 'No'}
+                              </span>
+                            </label>
                           )}
                         </td>
 

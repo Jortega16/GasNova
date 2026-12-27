@@ -997,3 +997,747 @@ def test_cr_official_cabys_auto_migration_and_no_local_fecha_emision(monkeypatch
     assert nc_res.status_code == 200, nc_res.text
     assert "fechaEmision" not in captured[0]
     assert captured[0]["detalle"][0]["codigoCabys"] == "3331100029900"
+
+
+def test_payment_methods_crud_validation_and_emission_codes():
+    from pts2_api.orba_client import _infer_payment_code
+
+    client, _SessionLocal = _make_billing_client()
+
+    res = client.get("/billing/payment-methods")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert len(body["data"]) == 3
+    cr_codes = {item["code"] for item in body["catalogs"]["CR"]}
+    pe_codes = {item["code"] for item in body["catalogs"]["PE"]}
+    assert {"01", "02", "03", "04", "05", "06", "07", "99"}.issubset(cr_codes)
+    assert {"008", "009", "005", "006", "003", "001", "007", "002", "999"}.issubset(pe_codes)
+
+    # Rechazar código inválido de Hacienda CR
+    bad_cr = client.put(
+        "/billing/payment-methods",
+        json={
+            "methods": [
+                {"name": "Raro", "hacienda_code": "88", "sunat_code": "008", "category": "other", "enabled": True}
+            ]
+        },
+    )
+    assert bad_cr.status_code == 422
+
+    # Rechazar dejar 0 métodos activos
+    no_active = client.put(
+        "/billing/payment-methods",
+        json={
+            "methods": [
+                {"name": "Efectivo", "hacienda_code": "01", "sunat_code": "008", "category": "cash", "enabled": False}
+            ]
+        },
+    )
+    assert no_active.status_code == 422
+
+    # Guardar lista personalizada y verificar persistencia
+    saved_res = client.put(
+        "/billing/payment-methods",
+        json={
+            "methods": [
+                {"id": "pm-visa", "name": "Tarjeta Visa", "short_label": "VISA", "hacienda_code": "02", "sunat_code": "006", "category": "card", "enabled": True, "is_default": True},
+                {"id": "pm-cash", "name": "Efectivo Colones", "short_label": "EFECTIVO", "hacienda_code": "01", "sunat_code": "008", "category": "cash", "enabled": True, "is_default": False},
+                {"id": "pm-sinpe", "name": "SINPE Móvil", "short_label": "SINPE", "hacienda_code": "06", "sunat_code": "999", "category": "transfer", "enabled": True, "is_default": False},
+                {"id": "pm-plat", "name": "Plataforma Digital", "short_label": "DIGITAL", "hacienda_code": "07", "sunat_code": "003", "category": "transfer", "enabled": True, "is_default": False},
+            ]
+        },
+    )
+    assert saved_res.status_code == 200, saved_res.text
+    reloaded = client.get("/billing/payment-methods").json()["data"]
+    assert [m["short_label"] for m in reloaded] == ["VISA", "EFECTIVO", "SINPE", "DIGITAL"]
+    assert reloaded[2]["hacienda_code"] == "06"
+    assert reloaded[0]["is_default"] is True
+
+    # Traducción de códigos CR (2 dígitos) y SUNAT (3 dígitos)
+    assert _infer_payment_code("06", "SINPE Móvil") == "06"
+    assert _infer_payment_code("07", "Plataforma Digital") == "07"
+    assert _infer_payment_code("008", "Efectivo") == "01"
+    assert _infer_payment_code("006", "Tarjeta de crédito") == "02"
+    assert _infer_payment_code("003", "Transferencia") == "04"
+    assert _infer_payment_code("007", "Cheques") == "03"
+
+
+def test_multiple_transactions_emit_single_invoice_with_all_lines(monkeypatch):
+    from pts2_api.ingestion import ingest
+    from pts2_api.models import DeviceUnit, PendingTransaction, Shift
+
+    client, SessionLocal = _make_billing_client()
+    client.put(
+        "/billing/config",
+        json={"enabled": True, "api_key": "orba_tpv_crkey1111", "country_code": "CR", "currency": "CRC"},
+    )
+
+    calls = []
+
+    def fake_emit(self, payload, *, idempotency_key):
+        calls.append((idempotency_key, payload))
+        return {
+            "fiscal": {
+                "document_id": 2001,
+                "status": "accepted",
+                "consecutive": "00100001010000000050",
+                "clave": "50624122600310100000100100001010000000050123456789",
+                "totals": {"grand_total": "16457.60"},
+            }
+        }
+
+    monkeypatch.setattr(OrbaClient, "emit_document", fake_emit)
+
+    sample_sales = [
+        {"pump": 1, "nozzle": 1, "trx": 501, "volume": 1.42, "amount": 1050.80, "fuel": "Regular Unleaded"},
+        {"pump": 1, "nozzle": 1, "trx": 502, "volume": 7.14, "amount": 5283.60, "fuel": "Regular Unleaded"},
+        {"pump": 2, "nozzle": 2, "trx": 503, "volume": 13.68, "amount": 10123.20, "fuel": "Premium Unleaded"},
+    ]
+    trx_ids = []
+    with SessionLocal() as db:
+        db.add(DeviceUnit(pump_id=1, native_unit="L"))
+        db.add(DeviceUnit(pump_id=2, native_unit="L"))
+        db.add(Shift(shift_id="SH-MULTI-01", operator_name="Cajero", start_time="2026-12-24 06:00", end_time="", status="Active"))
+        db.commit()
+        for sale in sample_sales:
+            ev = ingest(
+                db,
+                "PTS-MULTI",
+                {
+                    "Type": "UploadPumpTransaction",
+                    "Data": {
+                        "Pump": sale["pump"],
+                        "Nozzle": sale["nozzle"],
+                        "Transaction": sale["trx"],
+                        "DateTime": f"2026-12-24T12:0{sale['trx'] - 500}:00",
+                        "Volume": sale["volume"],
+                        "Amount": sale["amount"],
+                        "Price": 740.0,
+                    },
+                },
+                source="reconciliation",
+            )
+            trx_ids.append(db.query(PendingTransaction).filter_by(sale_key=ev.sale_key).one().trx_id)
+
+    lines_payload = [
+        {
+            "trx_id": trx_ids[i],
+            "pump_id": sale["pump"],
+            "pump_name": f"Cara {sale['pump']}",
+            "fuel_type": sale["fuel"],
+            "volume": sale["volume"],
+            "amount": sale["amount"],
+        }
+        for i, sale in enumerate(sample_sales)
+    ]
+
+    res = client.post(
+        "/billing/emit",
+        json={
+            "document_type": "01",
+            "shift_id": "SH-MULTI-01",
+            "lines": lines_payload,
+            "receiver": {
+                "identification_type": "02",
+                "identification": "3101555666",
+                "name": "Transportes CR SA",
+                "email": "facturas@cr.com",
+            },
+            "payment_method": "01",
+            "payment_label": "Efectivo",
+            "print_receipt": False,
+        },
+    )
+    assert res.status_code == 200, res.text
+    doc = res.json()["data"]
+
+    # Exactamente 1 llamada a FacturacionOrba con las 3 líneas consolidadas
+    assert len(calls) == 1
+    sent_payload = calls[0][1]
+    assert len(sent_payload["detalle"]) == 3
+    assert sent_payload["mtoImpVenta"] == 16457.6
+
+    with SessionLocal() as db:
+        docs = db.query(FiscalDocument).all()
+        assert len(docs) == 1
+        assert sorted(docs[0].source_trx_ids) == sorted(trx_ids)
+        assert db.query(PendingTransaction).count() == 0
+        txs = db.query(PumpTransaction).all()
+        assert len(txs) == 3
+        assert {tx.fiscal_document_id for tx in txs} == {doc["id"]}
+
+        # Insertar un documento en vuelo (pending_emit) y validar rechazo 409
+        inflight = FiscalDocument(
+            idempotency_key="inflight-key-1",
+            shift_id="SH-MULTI-01",
+            source_trx_ids=["TRX-INFLIGHT-1"],
+            country_code="CR",
+            environment="STAG",
+            document_type="03",
+            serie="W01",
+            currency="CRC",
+            status="pending_emit",
+        )
+        db.add(inflight)
+        db.commit()
+
+    # Misma idempotency_key en estado pending_emit -> 409
+    dup_same_key = client.post(
+        "/billing/emit",
+        json={
+            "document_type": "03",
+            "idempotency_key": "inflight-key-1",
+            "lines": [{"trx_id": "TRX-INFLIGHT-1", "pump_id": 1, "fuel_type": "Regular Unleaded", "volume": 2.0, "amount": 1480.0}],
+            "print_receipt": False,
+        },
+    )
+    assert dup_same_key.status_code == 409
+
+    # Distinta idempotency_key con misma transacción en pending_emit -> 409
+    dup_diff_key = client.post(
+        "/billing/emit",
+        json={
+            "document_type": "03",
+            "idempotency_key": "inflight-key-2",
+            "lines": [{"trx_id": "TRX-INFLIGHT-1", "pump_id": 1, "fuel_type": "Regular Unleaded", "volume": 2.0, "amount": 1480.0}],
+            "print_receipt": False,
+        },
+    )
+    assert dup_diff_key.status_code == 409
+    assert len(calls) == 1
+
+
+def test_emit_with_notes_and_extra_fields_persists_sends_and_prints(monkeypatch):
+    from pts2_api.orba_client import build_orba_v2_payload
+    from pts2_api.routers.print_receipt import _build_fiscal_receipt_bytes
+
+    client, SessionLocal = _make_billing_client()
+    client.put(
+        "/billing/config",
+        json={"enabled": True, "api_key": "orba_tpv_crkey1111", "country_code": "CR", "currency": "CRC"},
+    )
+
+    calls = []
+
+    def fake_emit(self, payload, *, idempotency_key):
+        calls.append((idempotency_key, payload))
+        tipo = payload.get("tipoDoc")
+        idx = len(calls)
+        return {
+            "fiscal": {
+                "document_id": 3000 + idx,
+                "status": "accepted",
+                "consecutive": f"00100001{tipo}0000000{idx}",
+                "clave": f"50624122600310100000100100001{tipo}0000000{idx}123456789",
+                "totals": {"grand_total": "5000.00"},
+            }
+        }
+
+    monkeypatch.setattr(OrbaClient, "emit_document", fake_emit)
+
+    # 1) Emitir TE (03) con campos adicionales + nota libre
+    te_res = client.post(
+        "/billing/emit",
+        json={
+            "document_type": "03",
+            "idempotency_key": "emit-obs-te-1",
+            "lines": [{"trx_id": "TRX-OBS-1", "pump_id": 1, "fuel_type": "Regular Unleaded", "volume": 10.0, "amount": 5000.0}],
+            "notes": "Entregado a cuadrilla norte",
+            "extra_fields": [
+                {"label": "Placa", "value": "abc-789"},
+                {"label": "Kilometraje", "value": "45200"},
+                {"label": "Orden de compra", "value": "OC-991"},
+            ],
+            "print_receipt": False,
+        },
+    )
+    assert te_res.status_code == 200, te_res.text
+    te_doc = te_res.json()["data"]
+    assert te_doc["notes"] == "Entregado a cuadrilla norte"
+    assert te_doc["vehicle_plate"] == "ABC-789"
+    assert len(te_doc["extra_fields"]) == 3
+    assert "Placa: abc-789 | Kilometraje: 45200 | Orden de compra: OC-991 | Entregado a cuadrilla norte" == te_doc["observations"]
+
+    # Payload CNX incluye observaciones, notas y otros
+    cnx_payload = calls[0][1]
+    assert cnx_payload["observaciones"] == te_doc["observations"]
+    assert cnx_payload["notas"] == te_doc["observations"]
+    assert cnx_payload["otros"] == [
+        {"etiqueta": "Placa", "valor": "abc-789"},
+        {"etiqueta": "Kilometraje", "valor": "45200"},
+        {"etiqueta": "Orden de compra", "valor": "OC-991"},
+    ]
+
+    # Búsqueda en GET /billing/documents por nota y por valor en extra_fields
+    by_note = client.get("/billing/documents", params={"search": "cuadrilla"}).json()["data"]
+    assert [d["id"] for d in by_note] == [te_doc["id"]]
+    by_extra = client.get("/billing/documents", params={"search": "OC-991"}).json()["data"]
+    assert [d["id"] for d in by_extra] == [te_doc["id"]]
+
+    # Conversión TE -> FE preserva notes y extra_fields
+    conv = client.post(
+        f"/billing/documents/{te_doc['id']}/convert-to-invoice",
+        json={
+            "receiver": {
+                "identification_type": "02",
+                "identification": "3101555666",
+                "name": "Transportes CR SA",
+                "email": "facturas@cr.com",
+            },
+            "print_receipt": False,
+        },
+    )
+    assert conv.status_code == 200, conv.text
+    fe_doc = conv.json()["invoice"]
+    assert fe_doc["notes"] == "Entregado a cuadrilla norte"
+    assert fe_doc["extra_fields"] == te_doc["extra_fields"]
+    assert calls[2][1]["observaciones"] == te_doc["observations"]
+
+    # Payload v2 consolida observaciones en fiscal_data["notes"]
+    v2_payload = build_orba_v2_payload(
+        country_code="CR",
+        currency="CRC",
+        document_type="03",
+        lines=[{"fuel_type": "Regular Unleaded", "volume": 5, "amount": 2500}],
+        mappings={},
+        notes="Detalle de ruta",
+        extra_fields=[{"label": "Chofer", "value": "Carlos"}],
+        vehicle_plate="XYZ-123",
+    )
+    assert v2_payload["fiscal_data"]["notes"] == "Placa: XYZ-123 | Chofer: Carlos | Detalle de ruta"
+
+    # Salida térmica ESC/POS incluye OBSERVACIONES, campos extra y nota
+    escpos = _build_fiscal_receipt_bytes(te_doc)
+    decoded = escpos.decode("cp850", errors="replace")
+    assert "OBSERVACIONES" in decoded
+    assert "Kilometraje: 45200" in decoded
+    assert "Orden de compra: OC-991" in decoded
+    assert "Entregado a cuadrilla norte" in decoded
+
+
+def test_dispensed_at_recorded_in_observations_for_cr_and_pe_while_emission_stays_current(monkeypatch):
+    from datetime import datetime
+    from pts2_api.ingestion import ingest
+    from pts2_api.models import DeviceUnit, PendingTransaction, Shift
+    from pts2_api.orba_client import build_orba_v2_payload
+    from pts2_api.routers.print_receipt import _build_fiscal_receipt_bytes
+
+    client, SessionLocal = _make_billing_client()
+    client.put(
+        "/billing/config",
+        json={"enabled": True, "api_key": "orba_tpv_crkey1111", "country_code": "CR", "currency": "CRC"},
+    )
+
+    calls = []
+
+    def fake_emit(self, payload, *, idempotency_key):
+        calls.append((idempotency_key, payload))
+        tipo = payload.get("tipoDoc")
+        idx = len(calls)
+        return {
+            "fiscal": {
+                "document_id": 4000 + idx,
+                "status": "accepted",
+                "consecutive": f"00100001{tipo}0000000{idx}",
+                "clave": f"50624122600310100000100100001{tipo}0000000{idx}123456789",
+                "totals": {"grand_total": "10000.00"},
+            }
+        }
+
+    monkeypatch.setattr(OrbaClient, "emit_document", fake_emit)
+
+    # Dos despachos a la 13:05 y 13:18 que se facturan más tarde
+    with SessionLocal() as db:
+        db.add(DeviceUnit(pump_id=1, native_unit="L"))
+        db.add(Shift(shift_id="SH-TIME-01", operator_name="Op", start_time="2026-12-24 06:00", end_time="", status="Active"))
+        db.commit()
+        ev1 = ingest(
+            db, "PTS-TIME",
+            {"Type": "UploadPumpTransaction", "Data": {"Pump": 1, "Nozzle": 1, "Transaction": 901, "DateTime": "2026-12-24T13:05:00", "Volume": 5.0, "Amount": 3700.0, "Price": 740.0}},
+            source="reconciliation",
+        )
+        ev2 = ingest(
+            db, "PTS-TIME",
+            {"Type": "UploadPumpTransaction", "Data": {"Pump": 1, "Nozzle": 1, "Transaction": 902, "DateTime": "2026-12-24T13:18:00", "Volume": 8.5, "Amount": 6300.0, "Price": 741.18}},
+            source="reconciliation",
+        )
+        t1 = db.query(PendingTransaction).filter_by(sale_key=ev1.sale_key).one().trx_id
+        t2 = db.query(PendingTransaction).filter_by(sale_key=ev2.sale_key).one().trx_id
+
+    res = client.post(
+        "/billing/emit",
+        json={
+            "document_type": "03",
+            "idempotency_key": "emit-dispensed-range-1",
+            "lines": [
+                {"trx_id": t1, "pump_id": 1, "fuel_type": "Regular Unleaded", "volume": 5.0, "amount": 3700.0},
+                {"trx_id": t2, "pump_id": 1, "fuel_type": "Regular Unleaded", "volume": 8.5, "amount": 6300.0},
+            ],
+            "notes": "Pago tardío",
+            "print_receipt": False,
+        },
+    )
+    assert res.status_code == 200, res.text
+    doc = res.json()["data"]
+    assert doc["dispensed_at"] == "2026-12-24 13:05 a 13:18"
+    assert "Hora despacho: 2026-12-24 13:05 a 13:18" in doc["observations"]
+    assert "Pago tardío" in doc["observations"]
+
+    # No se envía fechaEmision vieja al facturador (Hacienda / SUNAT recibe la hora actual)
+    sent = calls[0][1]
+    assert "fechaEmision" not in sent
+    assert "Hora despacho: 2026-12-24 13:05 a 13:18" in sent["observaciones"]
+    assert {"etiqueta": "Hora despacho", "valor": "2026-12-24 13:05 a 13:18"} in sent["otros"]
+
+    # Conversión TE -> FE conserva dispensed_at
+    conv = client.post(
+        f"/billing/documents/{doc['id']}/convert-to-invoice",
+        json={
+            "receiver": {"identification_type": "02", "identification": "3101555666", "name": "Empresa CR", "email": "e@cr.com"},
+            "print_receipt": False,
+        },
+    )
+    assert conv.status_code == 200, conv.text
+    fe_doc = conv.json()["invoice"]
+    assert fe_doc["dispensed_at"] == "2026-12-24 13:05 a 13:18"
+    assert "fechaEmision" not in calls[2][1]
+    assert "Hora despacho: 2026-12-24 13:05 a 13:18" in calls[2][1]["observaciones"]
+
+    # API v2 (CR/PE) también refleja Hora despacho en fiscal_data.notes sin fechaEmision
+    v2_pe = build_orba_v2_payload(
+        country_code="PE",
+        currency="PEN",
+        document_type="01",
+        lines=[{"fuel_type": "Diesel", "volume": 10, "amount": 180}],
+        mappings={},
+        vehicle_plate="ABC-123",
+        dispensed_at="2026-12-24 13:05:00",
+        notes="Entregado 1pm",
+    )
+    assert "Hora despacho: 2026-12-24 13:05:00" in v2_pe["fiscal_data"]["notes"]
+    assert "Placa: ABC-123" in v2_pe["fiscal_data"]["notes"]
+    assert "fechaEmision" not in v2_pe
+
+    # Impresión térmica distingue FECHA EMISION y HORA DESPACHO
+    decoded = _build_fiscal_receipt_bytes(doc).decode("cp850", errors="replace")
+    assert "FECHA EMISION:" in decoded
+    assert "HORA DESPACHO:" in decoded
+    assert "2026-12-24 13:05 a 13:18" in decoded
+
+
+def test_unified_escpos_receipt_for_cr_pe_te_fe_and_nc():
+    import base64
+    from pts2_api.models import FiscalDocument
+    from pts2_api.routers.billing import serialize_fiscal_document
+    from pts2_api.routers.print_receipt import _build_fiscal_receipt_bytes
+
+    inner_digest = "Px5xugVFo8TZvmDZy2HnoNDrNK1G4QhZQP3A7YqrBLg="
+    double_b64_digest = base64.b64encode(inner_digest.encode("utf-8")).decode("utf-8")
+
+    # 1) CR Factura / Tiquete con emisor completo, clave 50, CAByS, SON y SINPE
+    cr_doc = {
+        "country_code": "CR",
+        "environment": "STAG",
+        "document_type": "03",
+        "status": "accepted",
+        "currency": "CRC",
+        "consecutive": "00100001040000000099",
+        "fiscal_key": "50624122600030444023400100001040000000099117049921",
+        "digest_hash": double_b64_digest,
+        "qr_string": "50624122600030444023400100001040000000099117049921",
+        "emitted_at": "2026-12-24T14:00:00",
+        "dispensed_at": "2026-12-24 13:05:00",
+        "pump_label": "Cara 1",
+        "shift_id": "SH-01",
+        "cashier_name": "Josue",
+        "condition_of_sale": "01",
+        "payment_method": "06",
+        "payment_label": "",
+        "notes": "Pago posterior",
+        "extra_fields": [{"label": "Chofer", "value": "Luis"}],
+        "emitter": {
+            "name": "Estacion CR SA",
+            "identification": "304440234",
+            "identification_label": "Cédula",
+            "activity_code": "6201.0",
+            "branch_code": "001",
+            "branch_name": "Sede Central",
+            "terminal_code": "00001",
+            "address": "San Jose, Costa Rica",
+            "phone": "2222-3333",
+            "email": "facturas@estacion.cr",
+        },
+        "receiver": {"name": "Clientes Varios", "identification": "00000000"},
+        "lines": [
+            {
+                "description": "Gasolina Regular",
+                "cabys_code": "3331100029900",
+                "quantity": 10.0,
+                "unit_measure": "L",
+                "unit_price": 740.0,
+                "total_line": 7400.0,
+            }
+        ],
+        "totals": {
+            "subtotal_no_sujeto": "7400.00",
+            "tax_total": "0.00",
+            "grand_total": "7400.00",
+            "amount_in_words": "SIETE MIL CUATROCIENTOS CON 00/100 COLONES",
+            "tax_breakdown": [{"label": "No sujeto (0%)", "code": "11", "base": "7400.00", "tax": "0.00"}],
+            "schema_version": "4.4",
+            "legal_legend": "Autorizada mediante resolucion N MH-DGT-RES-0027-2024",
+        },
+    }
+    cr_txt = _build_fiscal_receipt_bytes(cr_doc).decode("cp850", errors="replace")
+    for expected in (
+        "Esquema Hacienda v4.4",
+        "Act. Econ.: 6201.0",
+        "facturas@estacion.cr",
+        "FECHA EMISION:",
+        "HORA DESPACHO:",
+        "2026-12-24 13:05:00",
+        "SURTIDOR:",
+        "TURNO:",
+        "CAJERO:",
+        "CAByS: 3331100029900",
+        "SON: SIETE MIL CUATROCIENTOS",
+        "SINPE Movil",
+        "Chofer: Luis",
+        "Pago posterior",
+        "Valor Resumen:",
+        inner_digest[:32],
+        "MH-DGT-RES-0027-2024",
+    ):
+        assert expected in cr_txt, f"Falta '{expected}' en recibo CR:\n{cr_txt}"
+
+    # 2) PE Factura con RUC, SUNAT UBL 2.1, placa, IGV, SON y leyenda RS 318-2017
+    pe_doc = {
+        "country_code": "PE",
+        "environment": "PROD",
+        "document_type": "01",
+        "status": "accepted",
+        "currency": "PEN",
+        "consecutive": "F001-00000123",
+        "digest_hash": inner_digest,
+        "qr_string": "20610553517|01|F001|00000123|27.46|180.00|2026-12-24|6|20123456789|",
+        "emitted_at": "2026-12-24T14:00:00",
+        "vehicle_plate": "ABC-123",
+        "condition_of_sale": "01",
+        "payment_method": "02",
+        "emitter": {
+            "name": "Grifo Peru SAC",
+            "identification": "20610553517",
+            "identification_label": "R.U.C.",
+            "address": "Av. Javier Prado 100, Lima",
+        },
+        "receiver": {"name": "Transportes Lima SAC", "identification": "20123456789"},
+        "lines": [
+            {
+                "description": "DIESEL B5 S-50",
+                "product_code": "DB5",
+                "quantity": 10.0,
+                "unit_measure": "GLL",
+                "unit_price": 15.2542,
+                "total_line": 180.0,
+                "attributes": [{"code": "7000", "value": "ABC-123"}],
+            }
+        ],
+        "totals": {
+            "subtotal_gravado": "152.54",
+            "tax_total": "27.46",
+            "grand_total": "180.00",
+            "amount_in_words": "CIENTO OCHENTA CON 00/100 SOLES",
+            "schema_version": "2.1",
+        },
+    }
+    pe_bytes = _build_fiscal_receipt_bytes(pe_doc)
+    pe_txt = pe_bytes.decode("cp850", errors="replace")
+    # Nivel de corrección Q (50) requerido por RS 113-2018/SUNAT en comando GS ( k
+    assert b"\x1d(k\x03\x001E\x32" in pe_bytes
+    for expected in (
+        "SUNAT UBL 2.1",
+        "R.U.C.: 20610553517",
+        "R.U.C.: 20123456789",
+        "PLACA / MATRICULA: ABC-123",
+        "OP. GRAVADA:",
+        "IGV (18%):",
+        "SON: CIENTO OCHENTA CON 00/100 SOLES",
+        "Representacion impresa de la factura",
+    ):
+        assert expected in pe_txt, f"Falta '{expected}' en recibo PE:\n{pe_txt}"
+
+    # 3) Nota de Crédito expone reference en serialize_fiscal_document y bloque en recibo
+    nc_model = FiscalDocument(
+        id=99,
+        idempotency_key="nc-test-99",
+        country_code="CR",
+        environment="STAG",
+        document_type="07",
+        consecutive="00100001030000000050",
+        fiscal_key="50624122600030444023400100001030000000050123456789",
+        currency="CRC",
+        condition_of_sale="01",
+        credit_days=0,
+        payment_method="01",
+        dispensed_at="2026-12-24 13:05:00",
+        notes="Anulacion por error de cliente",
+        request_payload={
+            "tipoDoc": "07",
+            "tipDocAfectado": "03",
+            "numDocAfectado": "50624122600030444023400100001040000000099117049921",
+            "codMotivo": "01",
+            "desMotivo": "Conversion a Factura Electronica",
+        },
+        emitter_json={"name": "Estacion CR SA", "identification": "304440234"},
+        receiver_json={"name": "Clientes Varios", "identification": "00000000"},
+        lines_json=[{"description": "Gasolina Regular", "quantity": 10.0, "unit_measure": "L", "unit_price": 740.0, "total_line": 7400.0}],
+        totals_json={"subtotal_no_sujeto": "7400.00", "tax_total": "0.00", "grand_total": "7400.00"},
+        status="accepted",
+        attempts=1,
+    )
+    serialized_nc = serialize_fiscal_document(nc_model)
+    assert serialized_nc["reference"] == {
+        "document_type": "03",
+        "number": "50624122600030444023400100001040000000099117049921",
+        "code": "01",
+        "reason": "Conversion a Factura Electronica",
+    }
+    nc_txt = _build_fiscal_receipt_bytes(serialized_nc).decode("cp850", errors="replace")
+    assert "NOTA DE CREDITO ELECTRONICA" in nc_txt
+    assert "DOCUMENTO DE REFERENCIA" in nc_txt
+    assert "Tiquete Electronico (TE)" in nc_txt
+    assert "Cod 01: Conversion a Factura Electronica" in nc_txt
+    assert "HORA DESPACHO:" in nc_txt
+    assert "Anulacion por error de cliente" in nc_txt
+
+
+def test_cr_locations_seed_endpoints_and_raw_address_parser(monkeypatch):
+    from pts2_api.cr_locations import parse_cr_address, seed_cr_locations_if_empty
+    from pts2_api.models import CrCanton, CrDistrict, CrProvince
+    from pts2_api.orba_client import build_orba_payload, build_orba_v2_payload, get_fuel_mapping_dict
+
+    client, SessionLocal = _make_billing_client()
+    client.put(
+        "/billing/config",
+        json={"enabled": True, "api_key": "orba_tpv_crkey3333", "country_code": "CR", "currency": "CRC"},
+    )
+
+    with SessionLocal() as db:
+        first = seed_cr_locations_if_empty(db)
+        assert first == {"provinces": 7, "cantons": 84, "districts": 492}
+        # Idempotente: segunda corrida no inserta duplicados
+        second = seed_cr_locations_if_empty(db)
+        assert second == {"provinces": 0, "cantons": 0, "districts": 0}
+        assert db.query(CrProvince).count() == 7
+        assert db.query(CrCanton).count() == 84
+        assert db.query(CrDistrict).count() == 492
+
+        parsed = parse_cr_address("Cartago, 02, 08, 3", db)
+        assert parsed["province_code"] == "3"
+        assert parsed["province_name"] == "Cartago"
+        assert parsed["canton_code"] == "08"
+        assert parsed["canton_name"] == "El Guarco"
+        assert parsed["district_code"] == "02"
+        assert parsed["district_name"] == "San Isidro"
+        assert parsed["otras_senas"] == ""
+        assert parsed["formatted_address"] == "Cartago, El Guarco, San Isidro"
+
+        parsed_with_senas = parse_cr_address("200m norte del parque, 02, 08, 3", db)
+        assert parsed_with_senas["otras_senas"] == "200m norte del parque"
+        assert parsed_with_senas["formatted_address"] == "Cartago, El Guarco, San Isidro, 200m norte del parque"
+
+        mappings = get_fuel_mapping_dict(db, "CR")
+        cnx_payload = build_orba_payload(
+            country_code="CR",
+            currency="CRC",
+            default_serie="W01",
+            document_type="01",
+            lines=[{"fuel_type": "Regular Unleaded", "volume": 10, "amount": 7400}],
+            mappings=mappings,
+            receiver={
+                "identification_type": "01",
+                "identification": "304440234",
+                "name": "Josue Ortega",
+                "email": "j@example.com",
+                "province": "3",
+                "canton": "08",
+                "district": "02",
+                "otras_senas": "Frente a la plaza",
+                "address": "Cartago, El Guarco, San Isidro, Frente a la plaza",
+            },
+        )
+        assert cnx_payload["cliente"]["provincia"] == "3"
+        assert cnx_payload["cliente"]["canton"] == "08"
+        assert cnx_payload["cliente"]["distrito"] == "02"
+        assert cnx_payload["cliente"]["otrasSenas"] == "Frente a la plaza"
+
+        v2_payload = build_orba_v2_payload(
+            country_code="CR",
+            currency="CRC",
+            document_type="01",
+            lines=[{"fuel_type": "Regular Unleaded", "volume": 10, "amount": 7400}],
+            mappings=mappings,
+            receiver={
+                "identification_type": "01",
+                "identification": "304440234",
+                "name": "Josue Ortega",
+                "email": "j@example.com",
+                "province": "3",
+                "canton": "08",
+                "district": "02",
+                "otras_senas": "Frente a la plaza",
+                "address": "Cartago, El Guarco, San Isidro, Frente a la plaza",
+            },
+        )
+        assert v2_payload["receiver"]["province"] == "3"
+        assert v2_payload["receiver"]["canton"] == "08"
+        assert v2_payload["receiver"]["district"] == "02"
+        assert v2_payload["receiver"]["otras_senas"] == "Frente a la plaza"
+
+    # Endpoints en cascada
+    prov_res = client.get("/billing/cr-locations/provinces")
+    assert prov_res.status_code == 200
+    assert len(prov_res.json()["data"]) == 7
+
+    cant_res = client.get("/billing/cr-locations/cantons", params={"province_code": "3"})
+    assert cant_res.status_code == 200
+    cantons = cant_res.json()["data"]
+    assert len(cantons) == 8
+    assert any(c["id"] == 308 and c["code"] == "08" and c["name"] == "El Guarco" for c in cantons)
+
+    dist_res = client.get("/billing/cr-locations/districts", params={"canton_id": 308})
+    assert dist_res.status_code == 200
+    districts = dist_res.json()["data"]
+    assert len(districts) == 4
+    assert any(d["id"] == 30802 and d["code"] == "02" and d["name"] == "San Isidro" for d in districts)
+
+    tree_res = client.get("/billing/cr-locations/tree")
+    assert tree_res.status_code == 200
+    assert len(tree_res.json()["data"]["provinces"]) == 7
+    assert len(tree_res.json()["data"]["cantons"]) == 84
+    assert len(tree_res.json()["data"]["districts"]) == 492
+
+    # Lookup CR enriquece automáticamente "Cartago, 02, 08, 3"
+    def fake_lookup(self, identification):
+        return {
+            "found": True,
+            "source": "customer",
+            "identification": identification,
+            "identification_type": "01",
+            "name": "Josue Ortega",
+            "email": "j@example.com",
+            "address": "Cartago, 02, 08, 3",
+        }
+
+    monkeypatch.setattr(OrbaClient, "lookup_customer", fake_lookup)
+    lk_res = client.get("/billing/customers/lookup", params={"identification": "304440234"})
+    assert lk_res.status_code == 200
+    lk = lk_res.json()["data"]
+    assert lk["province"] == "3"
+    assert lk["canton"] == "08"
+    assert lk["district"] == "02"
+    assert lk["province_name"] == "Cartago"
+    assert lk["canton_name"] == "El Guarco"
+    assert lk["district_name"] == "San Isidro"
+    assert lk["address"] == "Cartago, El Guarco, San Isidro"
+

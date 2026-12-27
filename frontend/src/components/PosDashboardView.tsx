@@ -3,16 +3,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   ArrowRightLeft,
+  Banknote,
   Car,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
+  CreditCard,
   FileText,
   Fuel,
   Loader2,
@@ -20,6 +23,7 @@ import {
   LogOut,
   Menu,
   MinusCircle,
+  Plus,
   Printer,
   Receipt,
   RefreshCw,
@@ -33,8 +37,11 @@ import {
   Zap,
 } from 'lucide-react';
 import { api, printFiscalReceiptWindow } from '../api';
-import type { BillingConfig, FiscalDocumentRecord } from '../api/types';
+import { PAYMENT_METHODS_UPDATED_EVENT } from '../api/client';
+import type { BillingConfig, FiscalDocumentRecord, FleetCardRecord, PosPaymentMethodConfig } from '../api/types';
 import type { DispenserState, FuelType, NozzleTransaction, Transaction } from '../types';
+import { CrLocationSelect } from './CrLocationSelect';
+import { useCrLocations } from '../hooks/useCrLocations';
 
 /**
  * Punto de venta GasNova · Caja — estética y flujo calcados de Facturación Orba · Caja:
@@ -55,14 +62,14 @@ const FUEL_LABEL = (ft: FuelType) => FUEL_META[ft]?.short || ft;
 const NOZZLE_DOT = (ft: FuelType) => FUEL_META[ft]?.dot || 'bg-slate-400';
 
 const STATUS_DOT: Record<string, string> = {
-  Dispensing: 'bg-emerald-500',
-  Fueling: 'bg-emerald-500',
-  Ready: 'bg-emerald-500',
+  Dispensing: 'bg-emerald-200',
+  Fueling: 'bg-emerald-200',
+  Ready: 'bg-amber-900',
   Prepaid: 'bg-amber-500',
   Authorized: 'bg-amber-500',
   Unpaid: 'bg-rose-500',
   EndOfTransaction: 'bg-rose-500',
-  Blocked: 'bg-red-600',
+  Blocked: 'bg-red-200',
   Offline: 'bg-slate-400',
   Idle: 'bg-slate-400',
 };
@@ -80,17 +87,87 @@ const STATUS_LABEL: Record<string, string> = {
   Idle: 'Libre',
 };
 
-const STATUS_CARD: Record<string, { border: string; headerBg: string; badge: string }> = {
-  Dispensing: { border: 'border-emerald-400', headerBg: 'bg-emerald-50', badge: 'text-emerald-700' },
-  Fueling: { border: 'border-emerald-400', headerBg: 'bg-emerald-50', badge: 'text-emerald-700' },
-  Ready: { border: 'border-emerald-400', headerBg: 'bg-emerald-50/70', badge: 'text-emerald-700' },
-  Prepaid: { border: 'border-amber-400', headerBg: 'bg-amber-50', badge: 'text-amber-700' },
-  Authorized: { border: 'border-amber-400', headerBg: 'bg-amber-50', badge: 'text-amber-700' },
-  Unpaid: { border: 'border-rose-400', headerBg: 'bg-rose-50', badge: 'text-rose-700' },
-  EndOfTransaction: { border: 'border-rose-400', headerBg: 'bg-rose-50', badge: 'text-rose-700' },
-  Blocked: { border: 'border-red-400', headerBg: 'bg-red-50', badge: 'text-red-700' },
-  Offline: { border: 'border-slate-300', headerBg: 'bg-slate-100', badge: 'text-slate-600' },
-  Idle: { border: 'border-slate-200', headerBg: 'bg-slate-50/80', badge: 'text-slate-600' },
+const STATUS_CARD: Record<string, { cardBg: string; border: string; headerBg: string; headerBorder: string; titleText: string; badge: string }> = {
+  Dispensing: {
+    cardBg: 'bg-emerald-600',
+    border: 'border-emerald-700',
+    headerBg: 'bg-emerald-700/55',
+    headerBorder: 'border-emerald-500/50',
+    titleText: 'text-white',
+    badge: 'text-white',
+  },
+  Fueling: {
+    cardBg: 'bg-emerald-600',
+    border: 'border-emerald-700',
+    headerBg: 'bg-emerald-700/55',
+    headerBorder: 'border-emerald-500/50',
+    titleText: 'text-white',
+    badge: 'text-white',
+  },
+  Ready: {
+    cardBg: 'bg-amber-400',
+    border: 'border-amber-500',
+    headerBg: 'bg-amber-500/40',
+    headerBorder: 'border-amber-600/25',
+    titleText: 'text-slate-950',
+    badge: 'text-slate-950',
+  },
+  Prepaid: {
+    cardBg: 'bg-amber-50',
+    border: 'border-amber-400',
+    headerBg: 'bg-amber-100/70',
+    headerBorder: 'border-amber-200',
+    titleText: 'text-slate-900',
+    badge: 'text-amber-800',
+  },
+  Authorized: {
+    cardBg: 'bg-amber-50',
+    border: 'border-amber-400',
+    headerBg: 'bg-amber-100/70',
+    headerBorder: 'border-amber-200',
+    titleText: 'text-slate-900',
+    badge: 'text-amber-800',
+  },
+  Unpaid: {
+    cardBg: 'bg-white',
+    border: 'border-rose-400',
+    headerBg: 'bg-rose-50',
+    headerBorder: 'border-slate-100',
+    titleText: 'text-slate-900',
+    badge: 'text-rose-700',
+  },
+  EndOfTransaction: {
+    cardBg: 'bg-white',
+    border: 'border-rose-400',
+    headerBg: 'bg-rose-50',
+    headerBorder: 'border-slate-100',
+    titleText: 'text-slate-900',
+    badge: 'text-rose-700',
+  },
+  Blocked: {
+    cardBg: 'bg-red-600',
+    border: 'border-red-700',
+    headerBg: 'bg-red-700/65',
+    headerBorder: 'border-red-500/50',
+    titleText: 'text-white',
+    badge: 'text-white',
+  },
+  Offline: {
+    cardBg: 'bg-slate-100',
+    border: 'border-slate-300',
+    headerBg: 'bg-slate-200/70',
+    headerBorder: 'border-slate-200',
+    titleText: 'text-slate-700',
+    badge: 'text-slate-600',
+  },
+  Idle: {
+    cardBg: 'bg-white',
+    border: 'border-slate-200',
+    headerBg: 'bg-slate-50/80',
+    headerBorder: 'border-slate-100',
+    titleText: 'text-slate-900',
+    badge: 'text-slate-600',
+  },
 };
 
 const FISCAL_STATUS_BADGE: Record<string, { label: string; cls: string }> = {
@@ -147,6 +224,10 @@ interface AttachedCustomer {
   email: string;
   phone: string;
   address: string;
+  province: string;
+  canton: string;
+  district: string;
+  otras_senas: string;
   activity_code: string;
   activities: Array<{ code: string; name: string }>;
 }
@@ -158,9 +239,49 @@ const EMPTY_CUSTOMER: AttachedCustomer = {
   email: '',
   phone: '',
   address: '',
+  province: '',
+  canton: '',
+  district: '',
+  otras_senas: '',
   activity_code: '',
   activities: [],
 };
+
+const FALLBACK_POS_PAYMENT_METHODS: PosPaymentMethodConfig[] = [
+  {
+    id: 'pm-card',
+    name: 'Tarjeta',
+    short_label: 'TARJETA',
+    hacienda_code: '02',
+    sunat_code: '006',
+    category: 'card',
+    enabled: true,
+    is_default: true,
+    sort_order: 0,
+  },
+  {
+    id: 'pm-cash',
+    name: 'Efectivo',
+    short_label: 'EFECTIVO',
+    hacienda_code: '01',
+    sunat_code: '008',
+    category: 'cash',
+    enabled: true,
+    is_default: false,
+    sort_order: 1,
+  },
+  {
+    id: 'pm-sinpe',
+    name: 'SINPE Móvil',
+    short_label: 'SINPE',
+    hacienda_code: '06',
+    sunat_code: '999',
+    category: 'transfer',
+    enabled: true,
+    is_default: false,
+    sort_order: 2,
+  },
+];
 
 type MenuFilter = 'all' | 'pending' | 'active' | 'history';
 
@@ -276,6 +397,7 @@ export default function PosDashboardView({
       ? 'PE'
       : 'CR';
   const isPe = countryCode === 'PE';
+  const { parseCrAddressText } = useCrLocations(!isPe);
   const orbaReady = Boolean(
     billingConfig ? (billingConfig.enabled && billingConfig.has_api_key) : billingStatus?.enabled,
   );
@@ -285,12 +407,76 @@ export default function PosDashboardView({
   const docCodeReceipt = isPe ? 'BV' : 'TE';
 
   const [docType, setDocType] = useState<'03' | '01'>('03');
-  const [paymentMethod, setPaymentMethod] = useState<'02' | '01' | '04'>('02');
+  const [posPaymentMethods, setPosPaymentMethods] = useState<PosPaymentMethodConfig[]>(FALLBACK_POS_PAYMENT_METHODS);
+  const [selectedPaymentId, setSelectedPaymentId] = useState<string>('pm-card');
   const [conditionOfSale, setConditionOfSale] = useState<'01' | '02'>('01');
+
+  useEffect(() => {
+    const loadPaymentMethods = () => {
+      void api.getFiscalPaymentMethods().then(res => {
+        if (res.ok && Array.isArray(res.data) && res.data.length > 0) {
+          setPosPaymentMethods(res.data);
+        }
+      });
+    };
+    loadPaymentMethods();
+    const onUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<PosPaymentMethodConfig[]>).detail;
+      if (Array.isArray(detail) && detail.length > 0) {
+        setPosPaymentMethods(detail);
+      } else {
+        loadPaymentMethods();
+      }
+    };
+    window.addEventListener(PAYMENT_METHODS_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(PAYMENT_METHODS_UPDATED_EVENT, onUpdated);
+  }, []);
+
+  const activePaymentMethods = useMemo(
+    () =>
+      posPaymentMethods
+        .filter(m => m.enabled)
+        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)),
+    [posPaymentMethods],
+  );
+
+  useEffect(() => {
+    if (activePaymentMethods.length === 0) return;
+    if (!activePaymentMethods.some(m => m.id === selectedPaymentId)) {
+      const preferred = activePaymentMethods.find(m => m.is_default) || activePaymentMethods[0];
+      setSelectedPaymentId(preferred.id);
+    }
+  }, [activePaymentMethods, selectedPaymentId]);
+
+  const selectedPaymentObj =
+    activePaymentMethods.find(m => m.id === selectedPaymentId) ||
+    activePaymentMethods.find(m => m.is_default) ||
+    activePaymentMethods[0] ||
+    FALLBACK_POS_PAYMENT_METHODS[0];
+  const paymentMethod = isPe ? selectedPaymentObj.sunat_code : selectedPaymentObj.hacienda_code;
+  const paymentLabel = selectedPaymentObj.name;
+  const isCashPayment =
+    selectedPaymentObj.category === 'cash' ||
+    paymentMethod === '01' ||
+    paymentMethod === '008' ||
+    paymentMethod === '009';
   const [creditDays, setCreditDays] = useState(15);
   const [vehiclePlate, setVehiclePlate] = useState('');
+  const [orderNotes, setOrderNotes] = useState('');
+  const [orderExtraFields, setOrderExtraFields] = useState<Array<{ id: string; label: string; value: string }>>([]);
+  const [showObservationsBox, setShowObservationsBox] = useState(false);
   const [cashReceived, setCashReceived] = useState('');
+  const [checkoutModalOpen, setCheckoutModalOpen] = useState(false);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
+
+  // Tarjeta de flota / fidelidad (opcional) en el modal de cobro
+  const [fleetQuery, setFleetQuery] = useState('');
+  const [fleetMatches, setFleetMatches] = useState<FleetCardRecord[]>([]);
+  const [fleetSearching, setFleetSearching] = useState(false);
+  const [selectedFleetCard, setSelectedFleetCard] = useState<FleetCardRecord | null>(null);
+  const [useFleetCardPayment, setUseFleetCardPayment] = useState(false);
+  const [fleetOdometer, setFleetOdometer] = useState('');
+  const [fleetLookupError, setFleetLookupError] = useState<string | null>(null);
 
   // Cliente adjunto & modal
   const [attachedCustomer, setAttachedCustomer] = useState<AttachedCustomer | null>(null);
@@ -301,6 +487,7 @@ export default function PosDashboardView({
 
   // Emisión & modales
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [orderError, setOrderError] = useState<string | null>(null);
   const [emittedDoc, setEmittedDoc] = useState<{
     doc: FiscalDocumentRecord;
@@ -329,7 +516,6 @@ export default function PosDashboardView({
 
   const [salesModalPumpId, setSalesModalPumpId] = useState<number | null>(null);
   const [salesModalFuelFilter, setSalesModalFuelFilter] = useState<'all' | FuelType>('all');
-  const [salesModalDraftIds, setSalesModalDraftIds] = useState<string[]>([]);
   const [stopConfirm, setStopConfirm] = useState<{ dispenserId: number; fuelType: FuelType } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -367,7 +553,7 @@ export default function PosDashboardView({
 
   const dispenserStatus = (d: DispenserState): string => {
     if (d.isBlocked) return 'Blocked';
-    const priority = ['Dispensing', 'Fueling', 'Unpaid', 'EndOfTransaction', 'Ready', 'Prepaid', 'Authorized', 'Offline'];
+    const priority = ['Dispensing', 'Fueling', 'Ready', 'Prepaid', 'Authorized', 'Unpaid', 'EndOfTransaction', 'Offline'];
     for (const st of priority) {
       if (d.nozzles.some(n => n.status === st)) return st;
     }
@@ -403,6 +589,15 @@ export default function PosDashboardView({
   const orderTotal = useMemo(() => orderLines.reduce((acc, l) => acc + l.amount, 0), [orderLines]);
   const orderVolume = useMemo(() => orderLines.reduce((acc, l) => acc + l.volume, 0), [orderLines]);
   const distinctPumpsInOrder = useMemo(() => new Set(orderLines.map(l => l.dispenserId)).size, [orderLines]);
+  const orderDispensedSummary = useMemo(() => {
+    const stamps = orderLines
+      .map(l => (l.dateTime || '').trim())
+      .filter(s => s && s !== 'N/A');
+    if (stamps.length === 0) return '';
+    const unique = Array.from(new Set(stamps));
+    if (unique.length === 1) return unique[0];
+    return `${unique[0]} a ${unique[unique.length - 1]}`;
+  }, [orderLines]);
 
   const taxPreview = useMemo(() => {
     if (isPe) {
@@ -414,10 +609,9 @@ export default function PosDashboardView({
   }, [isPe, orderTotal]);
 
   const cashReceivedNum = parseFloat(cashReceived);
-  const hasCashInput = paymentMethod === '01' && cashReceived.trim() !== '' && Number.isFinite(cashReceivedNum);
+  const hasCashInput = isCashPayment && cashReceived.trim() !== '' && Number.isFinite(cashReceivedNum);
   const changeDue = hasCashInput ? Math.max(0, cashReceivedNum - orderTotal) : 0;
   const missingCash = hasCashInput && cashReceivedNum < orderTotal ? orderTotal - cashReceivedNum : 0;
-  const saldoValue = paymentMethod === '01' && missingCash > 0 ? missingCash : orderTotal;
 
   const quickCashBills = isPe
     ? [20, 50, 100, 200]
@@ -533,8 +727,50 @@ export default function PosDashboardView({
     setSelectedSaleIds([]);
     setSelectedOrderIdx(null);
     setCashReceived('');
+    setOrderNotes('');
+    setOrderExtraFields([]);
+    setShowObservationsBox(false);
     setOrderError(null);
   };
+
+  const EXTRA_FIELD_PRESETS = ['Placa', 'Kilometraje', 'Orden de compra', 'Chofer', 'Unidad / Flota'];
+
+  const addExtraFieldRow = (presetLabel = '') => {
+    setOrderExtraFields(prev => {
+      if (prev.length >= 12) return prev;
+      return [
+        ...prev,
+        { id: `ef-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, label: presetLabel, value: '' },
+      ];
+    });
+    setShowObservationsBox(true);
+  };
+
+  const updateExtraFieldRow = (id: string, field: 'label' | 'value', val: string) => {
+    setOrderExtraFields(prev => prev.map(row => (row.id === id ? { ...row, [field]: val } : row)));
+  };
+
+  const removeExtraFieldRow = (id: string) => {
+    setOrderExtraFields(prev => prev.filter(row => row.id !== id));
+  };
+
+  const validExtraFields = useMemo(
+    () =>
+      orderExtraFields
+        .map(f => ({ label: f.label.trim().slice(0, 60), value: f.value.trim().slice(0, 200) }))
+        .filter(f => f.label && f.value),
+    [orderExtraFields],
+  );
+
+  const observationsPreview = useMemo(() => {
+    const parts: string[] = [];
+    for (const ef of validExtraFields) {
+      parts.push(`${ef.label}: ${ef.value}`);
+    }
+    const cleanNote = orderNotes.trim();
+    if (cleanNote) parts.push(cleanNote);
+    return parts.join(' | ').slice(0, 500);
+  }, [validExtraFields, orderNotes]);
 
   const handleQuickAddByPump = () => {
     setOrderError(null);
@@ -589,13 +825,25 @@ export default function PosDashboardView({
       const res = await api.lookupBillingCustomer(clean);
       if (res.ok && res.data?.found) {
         const d = res.data;
+        const parsedCr = !isPe
+          ? parseCrAddressText(d.address || '', {
+              province: d.province || '',
+              canton: d.canton || '',
+              district: d.district || '',
+              otrasSenas: d.otras_senas || '',
+            })
+          : null;
         setDraftCustomer(prev => ({
           ...prev,
           identification_type: d.identification_type || (!isPe ? inferCrIdType(clean) : prev.identification_type),
           name: d.name || prev.name,
           email: d.email || prev.email,
           phone: d.phone || prev.phone,
-          address: d.address || prev.address,
+          address: parsedCr && parsedCr.provinceCode ? parsedCr.formattedAddress : (d.address || prev.address),
+          province: parsedCr?.provinceCode || d.province || prev.province,
+          canton: parsedCr?.cantonCode || d.canton || prev.canton,
+          district: parsedCr?.districtCode || d.district || prev.district,
+          otras_senas: parsedCr ? parsedCr.otrasSenas : (d.otras_senas || prev.otras_senas),
           activities: d.activities || [],
           activity_code: d.selected_activity_code || (d.activities && d.activities[0]?.code) || prev.activity_code,
         }));
@@ -619,35 +867,84 @@ export default function PosDashboardView({
     if (docType === '01') setDocType('03');
   };
 
-  // Emisión fiscal directa en 1 paso desde ORDEN
-  const handleCheckout = async () => {
-    if (!canCollect || orderLines.length === 0 || submitting) return;
+  const handleLookupFleetCard = async () => {
+    const q = fleetQuery.trim();
+    if (!q) return;
+    setFleetSearching(true);
+    setFleetLookupError(null);
+    try {
+      const res = await api.lookupFleetCards(q);
+      if (!res.ok) {
+        setFleetLookupError(res.error || 'Error buscando tarjeta.');
+        return;
+      }
+      const list = res.matches || [];
+      setFleetMatches(list);
+      if (res.exact) {
+        setSelectedFleetCard(res.exact);
+        setUseFleetCardPayment(res.exact.card_type !== 'loyalty');
+        setFleetMatches([]);
+      } else if (list.length === 1) {
+        setSelectedFleetCard(list[0]);
+        setUseFleetCardPayment(list[0].card_type !== 'loyalty');
+        setFleetMatches([]);
+      } else if (list.length === 0) {
+        setFleetLookupError('No se encontró ninguna tarjeta con ese dato.');
+      }
+    } catch {
+      setFleetLookupError('No se pudo consultar el servicio de tarjetas.');
+    } finally {
+      setFleetSearching(false);
+    }
+  };
+
+  const applyFleetCardToCustomer = (card: FleetCardRecord) => {
+    setAttachedCustomer(prev => {
+      const base = prev || EMPTY_CUSTOMER;
+      return {
+        ...base,
+        identification: card.identification || base.identification,
+        identification_type:
+          !isPe && card.identification
+            ? inferCrIdType(card.identification)
+            : isPe && card.identification.replace(/\D/g, '').length === 11
+              ? '6'
+              : base.identification_type,
+        name: card.company_name || card.holder_name || base.name,
+        email: card.email || base.email,
+        phone: card.phone || base.phone,
+      };
+    });
+  };
+
+  const clearFleetSelection = () => {
+    setSelectedFleetCard(null);
+    setUseFleetCardPayment(false);
+    setFleetOdometer('');
+    setFleetLookupError(null);
+  };
+
+  // Emisión fiscal directa en 1 paso desde ORDEN (o tras modal de efectivo)
+  const executeCheckout = async () => {
+    if (!canCollect || orderLines.length === 0 || submitting || submittingRef.current) return;
     setOrderError(null);
+
+    const activeFleet = selectedFleetCard;
+    const isFleetPay = Boolean(activeFleet && useFleetCardPayment && activeFleet.card_type !== 'loyalty');
+    const isPostpaidFleet = Boolean(isFleetPay && activeFleet?.card_type === 'postpaid');
+    const effectiveCondition: '01' | '02' = isPostpaidFleet ? '02' : conditionOfSale;
+    const effectiveCreditDays = effectiveCondition === '02' ? Math.max(1, creditDays || 30) : 0;
+    const effectivePaymentMethod = isFleetPay ? '99' : paymentMethod;
+    const effectivePaymentLabel = isFleetPay && activeFleet
+      ? activeFleet.card_type === 'prepaid'
+        ? `Prepago ${activeFleet.card_code}`
+        : `Crédito Flota ${activeFleet.card_code}`
+      : paymentLabel;
 
     const rec = attachedCustomer;
     const cleanId = (rec?.identification || '').trim();
-    const cleanDigits = cleanId.replace(/\D/g, '');
     const cleanName = (rec?.name || '').trim();
     const cleanEmail = (rec?.email || '').trim();
-
-    if (isPe) {
-      if (docType === '03' && orderTotal >= 700 && (!cleanId || cleanId === '00000000')) {
-        setOrderError('Boleta ≥ S/ 700.00 en Perú: agrega DNI/CE/RUC del cliente.');
-        openCustomerModal();
-        return;
-      }
-      if (docType === '01' && (cleanDigits.length !== 11 || !cleanName)) {
-        setOrderError('Para Factura en Perú agrega RUC de 11 dígitos y razón social.');
-        openCustomerModal();
-        return;
-      }
-    } else if (docType === '01') {
-      if (!cleanId || cleanId === '00000000' || !cleanName || !cleanEmail || !cleanEmail.includes('@')) {
-        setOrderError('Para Factura Electrónica CR agrega cédula, nombre y correo válido.');
-        openCustomerModal();
-        return;
-      }
-    }
 
     const mappedLines = orderLines.map(l => ({
       trx_id: l.id,
@@ -656,12 +953,13 @@ export default function PosDashboardView({
       fuel_type: l.fuelType,
       volume: l.volume,
       amount: l.amount,
+      dispensed_at: l.dateTime && l.dateTime !== 'N/A' ? l.dateTime : undefined,
     }));
 
     // Compatibilidad si el padre no pasa `onOrderEmitted`
     if (!onOrderEmitted) {
       if (onCollectLines) {
-        onCollectLines(mappedLines, clearOrder, { docType, paymentMethod });
+        onCollectLines(mappedLines, clearOrder, { docType, paymentMethod: effectivePaymentMethod });
       } else {
         const groups = new Map<string, { dispenserId: number; fuelType: FuelType; trxIds: string[] }>();
         for (const line of orderLines) {
@@ -673,16 +971,60 @@ export default function PosDashboardView({
         groups.forEach(g => onCollectSelected(g.dispenserId, g.fuelType, g.trxIds));
         clearOrder();
       }
+      setCheckoutModalOpen(false);
       return;
     }
 
-    const paymentLabel =
-      paymentMethod === '02'
-        ? 'Tarjeta'
-        : paymentMethod === '04'
-          ? (isPe ? 'Yape / Plin' : 'SINPE')
-          : 'Efectivo';
+    const cleanNotes = orderNotes.trim().slice(0, 500);
+    const cleanedExtras = [...validExtraFields];
+    if (activeFleet) {
+      if (!cleanedExtras.some(e => e.label.toLowerCase() === 'tarjeta')) {
+        cleanedExtras.push({ label: 'Tarjeta', value: activeFleet.card_code });
+      }
+      if (activeFleet.vehicle_plate && !cleanedExtras.some(e => e.label.toLowerCase() === 'placa')) {
+        cleanedExtras.push({ label: 'Placa', value: activeFleet.vehicle_plate });
+      }
+      if (fleetOdometer.trim() && !cleanedExtras.some(e => e.label.toLowerCase().includes('kilomet'))) {
+        cleanedExtras.push({ label: 'Kilometraje', value: fleetOdometer.trim() });
+      }
+    }
+    const plateFromExtras = cleanedExtras.find(ef =>
+      ['placa', 'matricula', 'placa / matricula', 'placa/matricula'].includes(
+        ef.label.trim().toLowerCase().replace('í', 'i'),
+      ),
+    )?.value;
+    const effectivePlate = (vehiclePlate.trim() || activeFleet?.vehicle_plate || plateFromExtras || '').toUpperCase();
 
+    const processFleetCharge = async (fiscalDocId?: number) => {
+      if (!activeFleet) return;
+      try {
+        const chargeRes = await api.chargeFleetCard(activeFleet.id, {
+          amount: orderTotal,
+          volume: orderVolume,
+          fuel_types: Array.from(new Set(mappedLines.map(l => l.fuel_type))),
+          vehicle_plate: effectivePlate || undefined,
+          odometer_km: fleetOdometer.trim() || undefined,
+          fiscal_document_id: fiscalDocId && fiscalDocId > 0 ? fiscalDocId : undefined,
+          shift_id: shiftId,
+          operator_name: cashierName,
+          reference: mappedLines.map(l => l.trx_id).slice(0, 3).join(','),
+        });
+        if (chargeRes.ok && chargeRes.data) {
+          const pts = chargeRes.data.points_earned;
+          setFiscalDocNotice(
+            activeFleet.card_type === 'loyalty'
+              ? `Tarjeta ${activeFleet.card_code}: +${pts} pts acumulados (total: ${chargeRes.data.card.points_balance} pts).`
+              : `Tarjeta ${activeFleet.card_code}: movimiento aplicado. Disponible: ${displayCur}${chargeRes.data.card.available_amount.toFixed(2)}.`,
+          );
+        } else {
+          setFiscalDocNotice(`Comprobante emitido, pero no se pudo actualizar tarjeta ${activeFleet.card_code}: ${chargeRes.error || 'Error'}`);
+        }
+      } catch {
+        setFiscalDocNotice(`Comprobante emitido, pero falló la actualización de tarjeta ${activeFleet.card_code}.`);
+      }
+    };
+
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       if (!orbaReady) {
@@ -701,7 +1043,13 @@ export default function PosDashboardView({
           credit_days: conditionOfSale === '02' ? creditDays : 0,
           payment_method: paymentMethod,
           payment_label: paymentLabel,
-          vehicle_plate: isPe ? vehiclePlate.trim().toUpperCase() : '',
+          vehicle_plate: effectivePlate,
+          dispensed_at: orderDispensedSummary,
+          notes: cleanNotes,
+          extra_fields: cleanedExtras,
+          observations: orderDispensedSummary
+            ? `Hora despacho: ${orderDispensedSummary}${observationsPreview ? ` | ${observationsPreview}` : ''}`
+            : observationsPreview,
           cashier_name: cashierName || '',
           pump_label: Array.from(new Set(mappedLines.map(l => l.pump_name))).join(', '),
           receiver: rec && cleanId
@@ -712,6 +1060,14 @@ export default function PosDashboardView({
                 email: cleanEmail,
                 phone: rec.phone,
                 address: rec.address,
+                ...(!isPe
+                  ? {
+                      province: rec.province || '',
+                      canton: rec.canton || '',
+                      district: rec.district || '',
+                      otras_senas: rec.otras_senas || '',
+                    }
+                  : {}),
                 activity_code: rec.activity_code,
               }
             : { name: 'Clientes Varios', identification: '00000000', identification_type: isPe ? '1' : '01' },
@@ -753,10 +1109,11 @@ export default function PosDashboardView({
         await onOrderEmitted({
           lines: mappedLines,
           documentType: docType,
-          paymentLabel,
+          paymentLabel: effectivePaymentLabel,
           fiscalDoc: localDoc,
           contingency: true,
         });
+        await processFleetCharge(0);
         setEmittedDoc({
           doc: localDoc,
           contingency: true,
@@ -764,7 +1121,11 @@ export default function PosDashboardView({
           printOk: printRes.ok,
           printMsg: printRes.ok ? undefined : (printRes.error || 'Tiquetera no disponible'),
         });
+        setCheckoutModalOpen(false);
         clearOrder();
+        clearFleetSelection();
+        setFleetQuery('');
+        setFleetMatches([]);
         setAttachedCustomer(null);
         setVehiclePlate('');
         setDocType('03');
@@ -782,14 +1143,20 @@ export default function PosDashboardView({
               email: cleanEmail || undefined,
               phone: rec.phone.trim() || undefined,
               address: rec.address.trim() || undefined,
+              province: !isPe ? (rec.province.trim() || undefined) : undefined,
+              canton: !isPe ? (rec.canton.trim() || undefined) : undefined,
+              district: !isPe ? (rec.district.trim() || undefined) : undefined,
+              otras_senas: !isPe ? (rec.otras_senas.trim() || undefined) : undefined,
               activity_code: rec.activity_code.trim() || undefined,
             }
           : undefined,
-        payment_method: paymentMethod,
-        payment_label: paymentLabel,
-        condition_of_sale: conditionOfSale,
-        credit_days: conditionOfSale === '02' ? creditDays : 0,
-        vehicle_plate: isPe ? vehiclePlate.trim().toUpperCase() : '',
+        payment_method: effectivePaymentMethod,
+        payment_label: effectivePaymentLabel,
+        condition_of_sale: effectiveCondition,
+        credit_days: effectiveCreditDays,
+        vehicle_plate: effectivePlate,
+        notes: cleanNotes || undefined,
+        extra_fields: cleanedExtras.length > 0 ? cleanedExtras : undefined,
         shift_id: shiftId,
         cashier_name: cashierName,
         print_receipt: billingConfig?.auto_print ?? true,
@@ -805,10 +1172,11 @@ export default function PosDashboardView({
       await onOrderEmitted({
         lines: mappedLines,
         documentType: docType,
-        paymentLabel,
+        paymentLabel: effectivePaymentLabel,
         fiscalDoc: res.data,
         contingency,
       });
+      await processFleetCharge(res.data.id);
       setEmittedDoc({
         doc: res.data,
         contingency,
@@ -816,14 +1184,99 @@ export default function PosDashboardView({
         printOk: res.print_result ? res.print_result.ok : null,
         printMsg: res.print_result?.message,
       });
+      setCheckoutModalOpen(false);
       clearOrder();
+      clearFleetSelection();
+      setFleetQuery('');
+      setFleetMatches([]);
       setAttachedCustomer(null);
       setVehiclePlate('');
       setDocType('03');
       void loadFiscalDocs();
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
+  };
+
+  const openCheckoutModal = () => {
+    if (!canCollect || orderLines.length === 0 || submitting || submittingRef.current) return;
+    setOrderError(null);
+    setCashReceived('');
+    setCheckoutModalOpen(true);
+  };
+
+  const confirmCheckout = async () => {
+    if (!canCollect || orderLines.length === 0 || submitting || submittingRef.current) return;
+    const isFleetPay = Boolean(
+      selectedFleetCard && useFleetCardPayment && selectedFleetCard.card_type !== 'loyalty',
+    );
+    if (!isFleetPay && isCashPayment && missingCash > 0) return;
+    setOrderError(null);
+
+    if (selectedFleetCard) {
+      if (selectedFleetCard.status !== 'active') {
+        setOrderError(`La tarjeta ${selectedFleetCard.card_code} está ${selectedFleetCard.status}.`);
+        return;
+      }
+      if (selectedFleetCard.allowed_fuels.length > 0) {
+        const allowedLow = new Set(selectedFleetCard.allowed_fuels.map(f => f.toLowerCase()));
+        const badFuel = orderLines.find(l => !allowedLow.has(l.fuelType.toLowerCase()));
+        if (badFuel) {
+          setOrderError(`La tarjeta ${selectedFleetCard.card_code} no permite ${FUEL_LABEL(badFuel.fuelType)}.`);
+          return;
+        }
+      }
+      if (selectedFleetCard.require_odometer && !fleetOdometer.trim()) {
+        setOrderError(`Ingresa el kilometraje requerido para la tarjeta ${selectedFleetCard.card_code}.`);
+        return;
+      }
+      if (isFleetPay && selectedFleetCard.available_amount + 0.009 < orderTotal) {
+        setOrderError(
+          selectedFleetCard.card_type === 'prepaid'
+            ? `Saldo prepago insuficiente (${displayCur}${selectedFleetCard.available_amount.toFixed(2)}).`
+            : `Crédito pospago insuficiente (${displayCur}${selectedFleetCard.available_amount.toFixed(2)}).`,
+        );
+        return;
+      }
+      if (
+        isFleetPay &&
+        selectedFleetCard.daily_limit > 0 &&
+        selectedFleetCard.today_spent + orderTotal > selectedFleetCard.daily_limit + 0.009
+      ) {
+        setOrderError(
+          `Excede el tope diario de ${selectedFleetCard.card_code} (${displayCur}${selectedFleetCard.today_spent.toFixed(2)} / ${displayCur}${selectedFleetCard.daily_limit.toFixed(2)}).`,
+        );
+        return;
+      }
+    }
+
+    const rec = attachedCustomer;
+    const cleanId = (rec?.identification || '').trim();
+    const cleanDigits = cleanId.replace(/\D/g, '');
+    const cleanName = (rec?.name || '').trim();
+    const cleanEmail = (rec?.email || '').trim();
+
+    if (isPe) {
+      if (docType === '03' && orderTotal >= 700 && (!cleanId || cleanId === '00000000')) {
+        setOrderError('Boleta ≥ S/ 700.00 en Perú: agrega DNI/CE/RUC del cliente.');
+        openCustomerModal();
+        return;
+      }
+      if (docType === '01' && (cleanDigits.length !== 11 || !cleanName)) {
+        setOrderError('Para Factura en Perú agrega RUC de 11 dígitos y razón social.');
+        openCustomerModal();
+        return;
+      }
+    } else if (docType === '01') {
+      if (!cleanId || cleanId === '00000000' || !cleanName || !cleanEmail || !cleanEmail.includes('@')) {
+        setOrderError('Para Factura Electrónica CR agrega cédula, nombre y correo válido.');
+        openCustomerModal();
+        return;
+      }
+    }
+
+    await executeCheckout();
   };
 
   const filteredFiscalDocs = useMemo(() => {
@@ -837,10 +1290,15 @@ export default function PosDashboardView({
       const client = (doc.receiver?.rznSocial || doc.receiver?.name || '').toLowerCase();
       const totalVal = String((doc.totals as Record<string, unknown>)?.grand_total ?? '');
       const statusLbl = (FISCAL_STATUS_BADGE[doc.status]?.label || doc.status).toLowerCase();
+      const extraText = (doc.extra_fields || []).map(ef => `${ef.label} ${ef.value}`).join(' ').toLowerCase();
       return (
         (doc.consecutive || '').toLowerCase().includes(q) ||
         (doc.fiscal_key || '').toLowerCase().includes(q) ||
         (doc.vehicle_plate || '').toLowerCase().includes(q) ||
+        (doc.dispensed_at || '').toLowerCase().includes(q) ||
+        (doc.notes || '').toLowerCase().includes(q) ||
+        (doc.observations || '').toLowerCase().includes(q) ||
+        extraText.includes(q) ||
         (doc.pump_label || '').toLowerCase().includes(q) ||
         (doc.payment_label || '').toLowerCase().includes(q) ||
         (doc.shift_id || '').toLowerCase().includes(q) ||
@@ -938,13 +1396,25 @@ export default function PosDashboardView({
       const res = await api.lookupBillingCustomer(clean);
       if (res.ok && res.data?.found) {
         const d = res.data;
+        const parsedCr = !docIsPe
+          ? parseCrAddressText(d.address || '', {
+              province: d.province || '',
+              canton: d.canton || '',
+              district: d.district || '',
+              otrasSenas: d.otras_senas || '',
+            })
+          : null;
         setConvertCustomer(prev => ({
           ...prev,
           identification_type: d.identification_type || (!docIsPe ? inferCrIdType(clean) : prev.identification_type),
           name: d.name || prev.name,
           email: d.email || prev.email,
           phone: d.phone || prev.phone,
-          address: d.address || prev.address,
+          address: parsedCr && parsedCr.provinceCode ? parsedCr.formattedAddress : (d.address || prev.address),
+          province: parsedCr?.provinceCode || d.province || prev.province,
+          canton: parsedCr?.cantonCode || d.canton || prev.canton,
+          district: parsedCr?.districtCode || d.district || prev.district,
+          otras_senas: parsedCr ? parsedCr.otrasSenas : (d.otras_senas || prev.otras_senas),
           activities: d.activities || [],
           activity_code: d.selected_activity_code || (d.activities && d.activities[0]?.code) || prev.activity_code,
         }));
@@ -988,6 +1458,10 @@ export default function PosDashboardView({
           email: cleanEmail || undefined,
           phone: convertCustomer.phone.trim() || undefined,
           address: convertCustomer.address.trim() || undefined,
+          province: !docIsPe ? (convertCustomer.province.trim() || undefined) : undefined,
+          canton: !docIsPe ? (convertCustomer.canton.trim() || undefined) : undefined,
+          district: !docIsPe ? (convertCustomer.district.trim() || undefined) : undefined,
+          otras_senas: !docIsPe ? (convertCustomer.otras_senas.trim() || undefined) : undefined,
           activity_code: convertCustomer.activity_code.trim() || undefined,
         },
         vehicle_plate: docIsPe ? convertPlate.trim().toUpperCase() : undefined,
@@ -1018,27 +1492,19 @@ export default function PosDashboardView({
   const openPumpSalesModal = (pumpId: number) => {
     const pump = dispensers.find(d => d.id === pumpId);
     if (!pump) return;
-    const pumpPending = dispenserPendingLines(pump);
-    const alreadySelected = pumpPending.filter(p => orderIdSet.has(p.id)).map(p => p.id);
     setSalesModalFuelFilter('all');
-    setSalesModalDraftIds(alreadySelected.length > 0 ? alreadySelected : pumpPending.map(p => p.id));
     setSalesModalPumpId(pumpId);
   };
 
-  const applySalesModalSelection = () => {
-    if (salesModalPumpId === null) return;
-    const pump = dispensers.find(d => d.id === salesModalPumpId);
-    if (!pump) {
-      setSalesModalPumpId(null);
-      return;
-    }
-    const pumpSaleIdSet = new Set(dispenserPendingLines(pump).map(p => p.id));
+  const addSaleToOrder = (saleId: string) => {
+    if (!canCollect) return;
     setOrderError(null);
-    setSelectedSaleIds(prev => {
-      const kept = prev.filter(id => !pumpSaleIdSet.has(id));
-      return [...kept, ...salesModalDraftIds];
-    });
-    setSalesModalPumpId(null);
+    setSelectedSaleIds(prev => (prev.includes(saleId) ? prev : [...prev, saleId]));
+  };
+
+  const removeSaleFromOrder = (saleId: string) => {
+    setOrderError(null);
+    setSelectedSaleIds(prev => prev.filter(id => id !== saleId));
   };
 
   const salesModalPump = salesModalPumpId !== null ? dispensers.find(d => d.id === salesModalPumpId) || null : null;
@@ -1058,22 +1524,47 @@ export default function PosDashboardView({
     () => (salesModalFuelFilter === 'all' ? salesModalLines : salesModalLines.filter(l => l.fuelType === salesModalFuelFilter)),
     [salesModalLines, salesModalFuelFilter],
   );
-  const salesModalDraftSet = useMemo(() => new Set(salesModalDraftIds), [salesModalDraftIds]);
-  const selectedModalTotal = useMemo(
-    () => salesModalLines.filter(l => salesModalDraftSet.has(l.id)).reduce((acc, l) => acc + l.amount, 0),
-    [salesModalLines, salesModalDraftSet],
+  const modalAvailableLines = useMemo(
+    () => filteredModalLines.filter(l => !orderIdSet.has(l.id)),
+    [filteredModalLines, orderIdSet],
   );
+  const modalInOrderLines = useMemo(
+    () => salesModalLines.filter(l => orderIdSet.has(l.id)),
+    [salesModalLines, orderIdSet],
+  );
+  const modalInOrderTotal = useMemo(
+    () => modalInOrderLines.reduce((acc, l) => acc + l.amount, 0),
+    [modalInOrderLines],
+  );
+
+  const addAllFilteredModalSales = () => {
+    if (!canCollect || modalAvailableLines.length === 0) return;
+    setOrderError(null);
+    const toAdd = modalAvailableLines.map(l => l.id);
+    setSelectedSaleIds(prev => {
+      const next = new Set(prev);
+      toAdd.forEach(id => next.add(id));
+      return Array.from(next);
+    });
+  };
+
+  const removeAllPumpModalSales = () => {
+    if (salesModalLines.length === 0) return;
+    setOrderError(null);
+    const removeSet = new Set(salesModalLines.map(l => l.id));
+    setSelectedSaleIds(prev => prev.filter(id => !removeSet.has(id)));
+  };
   const terminalCode = billingConfig?.emitter_profile?.terminal?.code || '00001';
   const branchInfo = billingConfig?.emitter_profile?.branch;
   const activityCode = billingConfig?.emitter_profile?.tenant?.activity_code;
   const docBadgeLabel = docType === '01' ? 'FE' : docCodeReceipt;
-  const docHintLabel = docType === '01' ? 'Factura' : isPe ? 'Boleta' : 'Tiquete';
+  const docHintLabel = docType === '01' ? 'Factura Electrónica' : isPe ? 'Boleta de Venta' : 'Tiquete Electrónico';
 
   const checkoutBtnText = submitting
     ? 'Procesando...'
     : !canCollect
       ? 'Sin permiso para cobrar'
-      : `Cobrar ${docType === '01' ? 'factura FE' : isPe ? 'boleta BV' : 'tiquete TE'} ${displayCur}${orderTotal.toFixed(2)}`;
+      : 'Cobrar';
 
   return (
     <div
@@ -1428,7 +1919,14 @@ export default function PosDashboardView({
                               return (
                                 <tr key={doc.id} className="hover:bg-slate-50">
                                   <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                                    {(doc.emitted_at || doc.created_at || '').slice(0, 16).replace('T', ' ')}
+                                    <span className="block">
+                                      {(doc.emitted_at || doc.created_at || '').slice(0, 16).replace('T', ' ')}
+                                    </span>
+                                    {doc.dispensed_at && (
+                                      <span className="block text-[10px] text-blue-700/80" title="Hora original de despacho">
+                                        Desp: {doc.dispensed_at}
+                                      </span>
+                                    )}
                                   </td>
                                   <td className="py-2.5 px-2 font-mono text-[11px] font-semibold text-slate-600 whitespace-nowrap">
                                     {doc.shift_id || '—'}
@@ -1452,8 +1950,18 @@ export default function PosDashboardView({
                                       </span>
                                     )}
                                   </td>
-                                  <td className="py-2.5 px-2 text-slate-700 font-medium max-w-[200px] truncate">
-                                    {doc.receiver?.rznSocial || doc.receiver?.name || 'Clientes Varios'}
+                                  <td className="py-2.5 px-2 text-slate-700 font-medium max-w-[200px]">
+                                    <span className="block truncate">
+                                      {doc.receiver?.rznSocial || doc.receiver?.name || 'Clientes Varios'}
+                                    </span>
+                                    {(doc.observations || doc.notes) && (
+                                      <span
+                                        title={doc.observations || doc.notes || ''}
+                                        className="block truncate text-[10px] font-normal text-slate-500"
+                                      >
+                                        Obs: {doc.observations || doc.notes}
+                                      </span>
+                                    )}
                                   </td>
                                   <td className="py-2.5 px-2 text-slate-500 whitespace-nowrap">
                                     {doc.pump_label || '—'}{doc.payment_label ? ` · ${doc.payment_label}` : ''}
@@ -1617,12 +2125,18 @@ export default function PosDashboardView({
                 No hay surtidores en esta categoría.
               </div>
             ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-2.5">
+              <div className="flex flex-wrap items-stretch gap-2.5 content-start">
                 {filtered.map(d => {
                   const status = dispenserStatus(d);
                   const pumpPending = dispenserPendingLines(d);
                   const pendingCount = pumpPending.length;
-                  const pumpPendingTotal = pumpPending.reduce((acc, l) => acc + l.amount, 0);
+                  const getLineTs = (l: SaleLine) => {
+                    const parsed = Date.parse(l.dateTime || '');
+                    return Number.isFinite(parsed) ? parsed : (l.createdAt || 0);
+                  };
+                  const latestPending = pendingCount > 0
+                    ? pumpPending.reduce((best, curr) => (getLineTs(curr) >= getLineTs(best) ? curr : best))
+                    : null;
                   const someInOrder = pendingCount > 0 && pumpPending.some(p => orderIdSet.has(p.id));
                   const allInOrder = pendingCount > 0 && pumpPending.every(p => orderIdSet.has(p.id));
                   const dispensing = isDispensingStatus(status);
@@ -1631,6 +2145,36 @@ export default function PosDashboardView({
                   const firstFuel = d.nozzles[0]?.fuelType || 'Regular Unleaded';
                   const canPreauth = status === 'Idle' && pendingCount === 0 && !!onPreAuthorize && preAuthAvailable;
                   const style = STATUS_CARD[status] || STATUS_CARD.Idle;
+
+                  // Lectura digital tipo display de surtidor (Monto / Volumen / Precio)
+                  // Muestra solo la cara (1–6 mangueras asociadas internamente).
+                  // En reposo muestra 0; con ventas pendientes muestra únicamente la última.
+                  const lcdAmount = activeNozzle
+                    ? activeNozzle.currentAmount
+                    : latestPending
+                      ? latestPending.amount
+                      : 0;
+                  const lcdVolume = activeNozzle
+                    ? activeNozzle.currentVolume
+                    : latestPending
+                      ? latestPending.volume
+                      : 0;
+                  const lcdPrice = activeNozzle
+                    ? (activePrices[activeNozzle.fuelType] || 0)
+                    : latestPending
+                      ? (latestPending.volume > 0
+                          ? latestPending.amount / latestPending.volume
+                          : (activePrices[latestPending.fuelType] || 0))
+                      : readyNozzle
+                        ? (activePrices[readyNozzle.fuelType] || 0)
+                        : (activePrices[firstFuel] || 0);
+                  const isLiveOrPending = Boolean(activeNozzle) || pendingCount > 0;
+                  const hasFooter =
+                    Boolean(dispensing && onEmergencyStop && activeNozzle) ||
+                    Boolean(readyNozzle && onQuickAuthorize) ||
+                    pendingCount > 0 ||
+                    Boolean(d.isBlocked) ||
+                    canPreauth;
 
                   const handleTileClick = () => {
                     if (pendingCount > 0) {
@@ -1669,7 +2213,7 @@ export default function PosDashboardView({
                                 ? `Cara ${d.id}: clic para bloquear`
                                 : `Cara ${d.id}`
                       }
-                      className={`group flex flex-col justify-between min-h-[104px] rounded-xl border bg-white p-2.5 shadow-2xs cursor-pointer transition-all hover:shadow-sm active:scale-[0.98] ${style.border} ${
+                      className={`group flex flex-col min-w-[148px] w-fit max-w-full shrink-0 rounded-2xl border shadow-sm cursor-pointer overflow-hidden transition-all hover:shadow-md active:scale-[0.99] ${style.cardBg} ${style.border} ${
                         allInOrder
                           ? 'ring-2 ring-emerald-500/40'
                           : someInOrder
@@ -1677,104 +2221,155 @@ export default function PosDashboardView({
                             : ''
                       }`}
                     >
-                      {/* Fila superior: estado + badge/candado */}
-                      <div className="flex items-center justify-between gap-1">
+                      {/* Cabecera compacta: únicamente la cara */}
+                      <div className={`flex items-center justify-between gap-2 px-2.5 py-1.5 border-b ${style.headerBg} ${style.headerBorder}`}>
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className={`relative w-2 h-2 rounded-full shrink-0 ${STATUS_DOT[status] || 'bg-slate-400'}`}>
-                            {dispensing && <span className="absolute inset-0 rounded-full animate-ping bg-emerald-500" />}
+                          <span className={`relative w-2 h-2 rounded-full shrink-0 shadow-xs ${STATUS_DOT[status] || 'bg-slate-400'}`}>
+                            {dispensing && <span className="absolute inset-0 rounded-full animate-ping bg-emerald-200" />}
                           </span>
-                          <span className={`text-[10px] font-extrabold uppercase tracking-tight truncate ${style.badge}`}>
-                            {STATUS_LABEL[status] || status}
+                          <span className={`text-xs font-black tracking-tight whitespace-nowrap ${style.titleText}`}>
+                            Cara {d.id}
                           </span>
                         </div>
+
                         {pendingCount > 0 ? (
                           <span
-                            className={`min-w-5 h-5 px-1.5 rounded-full font-mono text-[10px] font-black flex items-center justify-center shrink-0 ${
+                            className={`min-w-4.5 h-4.5 px-1 rounded-full font-mono text-[10px] font-black flex items-center justify-center shrink-0 shadow-xs ${
                               allInOrder
                                 ? 'bg-emerald-600 text-white'
                                 : 'bg-rose-600 text-white'
                             }`}
                           >
-                            {allInOrder ? <Check className="w-3 h-3" /> : pendingCount}
+                            {allInOrder ? <Check className="w-2.5 h-2.5" /> : pendingCount}
                           </span>
                         ) : d.isBlocked ? (
-                          <Lock className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                          <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-white/20 text-white shrink-0">
+                            <Lock className="w-3 h-3" />
+                          </span>
                         ) : (
-                          <Unlock className="w-3.5 h-3.5 text-slate-300 group-hover:text-amber-600 transition-colors shrink-0" />
+                          <span
+                            className={`inline-flex h-5 w-5 items-center justify-center rounded-full transition-colors shrink-0 ${
+                              dispensing
+                                ? 'bg-white/15 text-emerald-100'
+                                : status === 'Ready'
+                                  ? 'bg-slate-950/10 text-slate-900'
+                                  : 'bg-white/80 text-slate-300 group-hover:bg-amber-50 group-hover:text-amber-600'
+                            }`}
+                          >
+                            <Unlock className="w-3 h-3" />
+                          </span>
                         )}
                       </div>
 
-                      {/* Centro: Cara # + dato clave */}
-                      <div className="my-1.5">
-                        <p className="text-base font-black text-slate-900 leading-none tracking-tight">
-                          Cara {d.id}
-                        </p>
-                        {activeNozzle ? (
-                          <p className="mt-1 font-mono text-xs font-black text-emerald-700 truncate">
-                            {displayCur}{activeNozzle.currentAmount.toFixed(2)}{' '}
-                            <span className="text-[10px] font-semibold text-slate-500">
-                              {activeNozzle.currentVolume.toFixed(1)}{curUnit}
+                      {/* Pantalla digital compacta: crece hacia la derecha según cifras */}
+                      <div className="p-2 flex-1 flex flex-col justify-center">
+                        <div className="rounded-xl bg-gradient-to-b from-[#0b192c] to-[#0f2440] p-1.5 border border-slate-800/80 shadow-inner space-y-1">
+                          {/* Monto */}
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[8px] font-bold uppercase tracking-wider text-sky-300/80 shrink-0 pl-0.5">
+                              Monto
                             </span>
-                          </p>
-                        ) : pendingCount > 0 ? (
-                          <p className="mt-1 font-mono text-xs font-black text-slate-800 truncate">
-                            {displayCur}{pumpPendingTotal.toFixed(2)}{' '}
-                            <span className="font-sans text-[10px] font-semibold text-slate-500">
-                              · {pendingCount} {pendingCount === 1 ? 'venta' : 'ventas'}
+                            <div className="flex-1 rounded-md bg-[#07111f]/90 border border-sky-400/20 px-1.5 py-0.5 text-right">
+                              <span
+                                className={`font-mono tabular-nums text-[13px] font-black tracking-tight leading-none block whitespace-nowrap ${
+                                  activeNozzle
+                                    ? 'text-emerald-400'
+                                    : pendingCount > 0
+                                      ? 'text-sky-100'
+                                      : 'text-sky-300/35'
+                                }`}
+                              >
+                                {displayCur}{lcdAmount.toFixed(2)}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Volumen */}
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[8px] font-bold uppercase tracking-wider text-sky-300/80 shrink-0 pl-0.5">
+                              Vol ({curUnit})
                             </span>
-                          </p>
-                        ) : d.isBlocked ? (
-                          <p className="mt-1 text-[10px] font-semibold text-red-600 truncate">
-                            Tocar para activar
-                          </p>
-                        ) : (
-                          <p className="mt-1 text-[10px] font-medium text-slate-400 group-hover:text-amber-700 truncate transition-colors">
-                            {onToggleBlock ? 'Tocar para bloquear' : 'Lista'}
-                          </p>
-                        )}
+                            <div className="flex-1 rounded-md bg-[#07111f]/90 border border-sky-400/15 px-1.5 py-0.5 text-right">
+                              <span
+                                className={`font-mono tabular-nums text-[11px] font-extrabold tracking-tight leading-none block whitespace-nowrap ${
+                                  isLiveOrPending ? 'text-sky-200' : 'text-sky-300/35'
+                                }`}
+                              >
+                                {lcdVolume.toFixed(2)}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Precio */}
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[8px] font-bold uppercase tracking-wider text-sky-300/80 shrink-0 pl-0.5">
+                              Precio
+                            </span>
+                            <div className="flex-1 rounded-md bg-[#07111f]/90 border border-amber-400/15 px-1.5 py-0.5 text-right">
+                              <span className="font-mono tabular-nums text-[11px] font-bold tracking-tight leading-none block whitespace-nowrap text-amber-300/90">
+                                {displayCur}{lcdPrice.toFixed(2)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
                       </div>
 
-                      {/* Pie: acción rápida contextual */}
-                      {dispensing && onEmergencyStop && activeNozzle ? (
-                        <button
-                          type="button"
-                          onClick={e => {
-                            e.stopPropagation();
-                            setStopConfirm({ dispenserId: d.id, fuelType: activeNozzle.fuelType });
-                          }}
-                          className="w-full flex items-center justify-center gap-1 rounded-lg bg-rose-600 hover:bg-rose-700 py-1 text-[10px] font-extrabold text-white cursor-pointer transition-colors"
-                        >
-                          <Square className="w-2.5 h-2.5 fill-current" />
-                          Parar
-                        </button>
-                      ) : readyNozzle && onQuickAuthorize ? (
-                        <button
-                          type="button"
-                          onClick={e => {
-                            e.stopPropagation();
-                            onQuickAuthorize(d.id, readyNozzle.fuelType);
-                          }}
-                          className="w-full flex items-center justify-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 py-1 text-[10px] font-extrabold text-white cursor-pointer transition-colors"
-                        >
-                          <Zap className="w-3 h-3" />
-                          Autorizar
-                        </button>
-                      ) : canPreauth ? (
-                        <button
-                          type="button"
-                          onClick={e => {
-                            e.stopPropagation();
-                            onPreAuthorize!(d.id, firstFuel);
-                          }}
-                          className="w-full rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 py-1 text-[10px] font-extrabold text-blue-700 cursor-pointer transition-colors"
-                        >
-                          Prepago
-                        </button>
-                      ) : pendingCount > 0 ? (
-                        <span className={`text-[10px] font-bold ${allInOrder ? 'text-emerald-700' : 'text-blue-600'}`}>
-                          {allInOrder ? 'En orden · ver' : 'Ver ventas →'}
-                        </span>
-                      ) : null}
+                      {/* Pie ultra-limpio (solo cuando hay acción o estado relevante) */}
+                      {hasFooter && (
+                        <div className="flex items-center justify-between gap-1.5 px-2 pb-2 mt-auto">
+                          {dispensing && onEmergencyStop && activeNozzle ? (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                setStopConfirm({ dispenserId: d.id, fuelType: activeNozzle.fuelType });
+                              }}
+                              className="w-full flex items-center justify-center gap-1 rounded-lg bg-white hover:bg-rose-50 py-1 text-[10px] font-extrabold text-rose-700 cursor-pointer shadow-xs transition-colors"
+                            >
+                              <Square className="w-2.5 h-2.5 fill-current" />
+                              Parar
+                            </button>
+                          ) : readyNozzle && onQuickAuthorize ? (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                onQuickAuthorize(d.id, readyNozzle.fuelType);
+                              }}
+                              className="w-full flex items-center justify-center gap-1 rounded-lg bg-slate-900 hover:bg-slate-800 py-1 text-[10px] font-extrabold text-white cursor-pointer shadow-xs transition-colors"
+                            >
+                              <Zap className="w-3 h-3" />
+                              Autorizar
+                            </button>
+                          ) : pendingCount > 0 ? (
+                            <div
+                              className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-0.5 text-[10px] font-extrabold whitespace-nowrap ${
+                                allInOrder
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-blue-50 text-blue-700 border border-blue-200'
+                              }`}
+                            >
+                              <span>{pendingCount} {pendingCount === 1 ? 'venta' : 'ventas'}</span>
+                              <span>{allInOrder ? 'En orden' : '→'}</span>
+                            </div>
+                          ) : d.isBlocked ? (
+                            <span className="w-full rounded-lg bg-white/20 border border-white/30 px-2 py-0.5 text-center text-[10px] font-bold text-white whitespace-nowrap">
+                              Bloqueada
+                            </span>
+                          ) : canPreauth ? (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                onPreAuthorize!(d.id, firstFuel);
+                              }}
+                              className="w-full rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 py-0.5 text-[10px] font-extrabold text-blue-700 cursor-pointer transition-colors"
+                            >
+                              Prepago
+                            </button>
+                          ) : null}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1789,50 +2384,13 @@ export default function PosDashboardView({
         <aside className="bg-white border-t lg:border-t-0 lg:border-l border-slate-200 flex flex-col min-w-0 min-h-0">
           {/* Cabecera ORDEN */}
           <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-200 shrink-0">
-            <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="flex items-center gap-2 min-w-0">
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-900">Orden</h2>
-              <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-black ${
-                docType === '01' ? 'bg-blue-100 text-blue-800' : 'bg-amber-100 text-amber-800'
-              }`}>
-                {docBadgeLabel}
-              </span>
-              <span className="text-xs text-slate-500 font-medium hidden sm:inline">{docHintLabel}</span>
-              <div className="flex items-center gap-1 ml-1">
-                <button
-                  type="button"
-                  onClick={() => { setDocType('03'); setOrderError(null); }}
-                  className={`rounded-lg px-2 py-0.5 text-[11px] font-bold cursor-pointer border transition-colors ${
-                    docType === '03'
-                      ? 'bg-[#2563eb] border-[#2563eb] text-white'
-                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  {docCodeReceipt}
-                </button>
-                {canIssueInvoice && (
-                  <button
-                    type="button"
-                    onClick={() => { setDocType('01'); setOrderError(null); }}
-                    className={`rounded-lg px-2 py-0.5 text-[11px] font-bold cursor-pointer border transition-colors ${
-                      docType === '01'
-                        ? 'bg-[#2563eb] border-[#2563eb] text-white'
-                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                    }`}
-                  >
-                    FE
-                  </button>
-                )}
-                {onOpenFiscalDocuments && (
-                  <button
-                    type="button"
-                    onClick={onOpenFiscalDocuments}
-                    title="Abrir comprobantes para emitir Nota de Crédito"
-                    className="rounded-lg px-2 py-0.5 text-[11px] font-bold cursor-pointer border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-                  >
-                    NC
-                  </button>
-                )}
-              </div>
+              {orderLines.length > 0 && (
+                <span className="rounded-full bg-blue-50 border border-blue-200 px-2 py-0.5 text-[10px] font-black text-blue-700 font-mono">
+                  {orderLines.length}
+                </span>
+              )}
             </div>
             <button
               type="button"
@@ -1843,17 +2401,15 @@ export default function PosDashboardView({
             </button>
           </div>
 
-          {/* Acordeón de detalles (borde izquierdo ámbar para TE/BV, azul para FE) */}
-          <div className={`border-b border-slate-200 border-l-4 shrink-0 ${
-            docType === '01' ? 'border-l-blue-500 bg-blue-50/40' : 'border-l-amber-400 bg-amber-50/40'
-          }`}>
+          {/* Acordeón de detalles */}
+          <div className="border-b border-slate-200 border-l-4 border-l-blue-500 bg-slate-50/70 shrink-0">
             <button
               type="button"
               onClick={() => setDetailsExpanded(v => !v)}
               className="w-full flex items-center justify-between px-3.5 py-2 text-left text-xs font-semibold text-slate-700 cursor-pointer"
             >
               <span className="truncate">
-                {terminalCode} · {cashierName || 'Operador'} · {docBadgeLabel} {isPe ? 'UBL 2.1' : 'v4.4'}
+                {terminalCode} · {cashierName || 'Operador'}
                 {attachedCustomer?.name ? ` · ${attachedCustomer.name}` : ''}
               </span>
               {detailsExpanded ? <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" /> : <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />}
@@ -2028,85 +2584,22 @@ export default function PosDashboardView({
             </div>
             <div className="rounded-xl border border-slate-200 bg-white px-2.5 py-2">
               <span className="block text-[10px] font-bold uppercase text-slate-500">Saldo</span>
-              <strong className="font-mono text-sm font-black text-amber-700">{displayCur}{saldoValue.toFixed(2)}</strong>
+              <strong className="font-mono text-sm font-black text-amber-700">{displayCur}{orderTotal.toFixed(2)}</strong>
             </div>
           </div>
 
-          {/* 3 botones de medio de pago */}
-          <div className="grid grid-cols-3 gap-2 px-3 pt-2.5 shrink-0">
-            {([
-              { code: '02' as const, label: 'TARJETA' },
-              { code: '01' as const, label: 'EFECTIVO' },
-              { code: '04' as const, label: isPe ? 'YAPE / PLIN' : 'SINPE' },
-            ]).map(pm => (
-              <button
-                key={pm.code}
-                type="button"
-                onClick={() => setPaymentMethod(pm.code)}
-                className={`min-h-9 rounded-xl border text-[11px] font-extrabold uppercase cursor-pointer transition-all ${
-                  paymentMethod === pm.code
-                    ? 'bg-gradient-to-r from-[#1d2cff] to-[#2563eb] border-[#2563eb] text-white shadow-xs'
-                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                {pm.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Caja de efectivo / vuelto */}
-          {paymentMethod === '01' && orderTotal > 0 && (
-            <div className="mx-3 mt-2 rounded-xl border border-slate-200 bg-slate-50 p-2 space-y-1.5 shrink-0">
-              <div className="flex items-center gap-2">
-                <input
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={cashReceived}
-                  onChange={e => setCashReceived(e.target.value)}
-                  placeholder="Monto recibido en efectivo"
-                  className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-blue-500 focus:outline-none"
-                />
-                <span className={`text-xs font-black font-mono shrink-0 ${missingCash > 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
-                  {missingCash > 0
-                    ? `Falta ${displayCur}${missingCash.toFixed(2)}`
-                    : `Cambio ${displayCur}${changeDue.toFixed(2)}`}
-                </span>
-              </div>
-              <div className="grid grid-cols-5 gap-1">
-                <button
-                  type="button"
-                  onClick={() => setCashReceived(orderTotal.toFixed(2))}
-                  className="rounded-md border border-slate-200 bg-white py-1 text-[10px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
-                >
-                  Exacto
-                </button>
-                {quickCashBills.map(bill => (
-                  <button
-                    key={bill}
-                    type="button"
-                    onClick={() => setCashReceived(String(bill))}
-                    className="rounded-md border border-slate-200 bg-white py-1 font-mono text-[10px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
-                  >
-                    {bill >= 1000 ? `${bill / 1000}k` : bill}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {orderError && (
+          {orderError && !checkoutModalOpen && (
             <div className="mx-3 mt-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 shrink-0">
               {orderError}
             </div>
           )}
 
-          {/* Botón principal de cobro (gradiente azul idéntico a la captura) */}
+          {/* Botón principal de cobro */}
           <div className="p-3 shrink-0">
             <button
               type="button"
               disabled={!canCollect || orderLines.length === 0 || submitting}
-              onClick={handleCheckout}
+              onClick={openCheckoutModal}
               className="w-full min-h-[48px] rounded-xl bg-gradient-to-r from-[#1d2cff] to-[#2563eb] px-4 text-sm font-extrabold text-white shadow-md hover:opacity-95 disabled:from-[#818cf8] disabled:to-[#93a5fd] disabled:opacity-75 disabled:cursor-not-allowed cursor-pointer transition-all flex items-center justify-center gap-2"
             >
               {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -2115,6 +2608,585 @@ export default function PosDashboardView({
           </div>
         </aside>
       </div>
+
+      {/* ── Modal Unificado de Cobro (comprobante, forma de pago y efectivo) ── */}
+      {checkoutModalOpen && (() => {
+        const rec = attachedCustomer;
+        const cleanId = (rec?.identification || '').trim();
+        const cleanDigits = cleanId.replace(/\D/g, '');
+        const cleanName = (rec?.name || '').trim();
+        const cleanEmail = (rec?.email || '').trim();
+        const needsCustomer =
+          (isPe && docType === '03' && orderTotal >= 700 && (!cleanId || cleanId === '00000000')) ||
+          (isPe && docType === '01' && (cleanDigits.length !== 11 || !cleanName)) ||
+          (!isPe && docType === '01' && (!cleanId || cleanId === '00000000' || !cleanName || !cleanEmail || !cleanEmail.includes('@')));
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+            onClick={() => { if (!submitting) setCheckoutModalOpen(false); }}
+          >
+            <div
+              className="w-full max-w-lg max-h-[90vh] rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl flex flex-col overflow-hidden"
+              onClick={e => e.stopPropagation()}
+            >
+              {/* Header */}
+              <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 shrink-0">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center shrink-0">
+                    <Receipt className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-black text-slate-900">Cobrar orden</h3>
+                    <p className="text-xs text-slate-500">
+                      {orderLines.length} {orderLines.length === 1 ? 'despacho' : 'despachos'} · {orderVolume.toFixed(2)} {curUnit}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => setCheckoutModalOpen(false)}
+                  aria-label="Cerrar ventana de cobro"
+                  className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Cuerpo scrollable */}
+              <div className="p-5 space-y-4 overflow-y-auto">
+                {/* 1. Total a cobrar */}
+                <div className="rounded-xl bg-[#1b365d] px-4 py-3.5 flex items-center justify-between text-white">
+                  <div>
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-300 block">Total a cobrar</span>
+                    {isPe && (
+                      <span className="text-[10px] font-mono text-slate-300/90">
+                        Gravado {displayCur}{taxPreview.base.toFixed(2)} · IGV {displayCur}{taxPreview.tax.toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+                  <span className="font-mono text-2xl font-black">{displayCur}{orderTotal.toFixed(2)}</span>
+                </div>
+
+                {/* Separación explícita: hora de despacho vs. hora de emisión fiscal */}
+                {orderDispensedSummary && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 text-slate-700 font-semibold">
+                      <Clock className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                      <span>Despacho: <strong className="font-mono text-slate-900">{orderDispensedSummary}</strong></span>
+                    </span>
+                    <span className="text-[10px] font-bold text-slate-500">
+                      Emisión fiscal: hora actual ({isPe ? 'SUNAT' : 'Hacienda'})
+                    </span>
+                  </div>
+                )}
+
+                {/* Resumen de consolidación cuando hay varias transacciones */}
+                {orderLines.length > 1 && (
+                  <div className="rounded-xl border border-blue-200 bg-blue-50/50 overflow-hidden">
+                    <div className="flex items-center justify-between px-3 py-2 border-b border-blue-100 text-[11px] font-extrabold text-blue-900">
+                      <span>Se emitirá 1 solo comprobante con {orderLines.length} transacciones</span>
+                      <span className="font-mono">{orderVolume.toFixed(2)} {curUnit}</span>
+                    </div>
+                    <div className="max-h-28 overflow-y-auto divide-y divide-blue-100/70 bg-white/80">
+                      {orderLines.map(line => (
+                        <div key={line.id} className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px]">
+                          <span className="font-semibold text-slate-700 truncate">
+                            Cara {line.dispenserId} · {FUEL_LABEL(line.fuelType)}
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0 font-mono">
+                            <span className="text-slate-500">{line.volume.toFixed(2)} {curUnit}</span>
+                            <span className="font-bold text-slate-900">{displayCur}{line.amount.toFixed(2)}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* 2. Tipo de comprobante */}
+                <div className="space-y-2">
+                  <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600">
+                    Tipo de comprobante
+                  </label>
+                  <div className={`grid gap-2 ${canIssueInvoice ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                    <button
+                      type="button"
+                      onClick={() => { setDocType('03'); setOrderError(null); }}
+                      className={`flex flex-col items-start rounded-xl border-2 px-3.5 py-2.5 text-left cursor-pointer transition-all ${
+                        docType === '03'
+                          ? 'border-blue-600 bg-blue-50 text-blue-950 shadow-xs'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between w-full gap-1">
+                        <span className="text-xs font-black">
+                          {isPe ? 'Boleta de Venta' : 'Tiquete Electrónico'}
+                        </span>
+                        <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-black ${
+                          docType === '03' ? 'bg-blue-600 text-white' : 'bg-amber-100 text-amber-800'
+                        }`}>
+                          {docCodeReceipt}
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-slate-500 mt-0.5">Consumidor final · rápido</span>
+                    </button>
+
+                    {canIssueInvoice && (
+                      <button
+                        type="button"
+                        onClick={() => { setDocType('01'); setOrderError(null); }}
+                        className={`flex flex-col items-start rounded-xl border-2 px-3.5 py-2.5 text-left cursor-pointer transition-all ${
+                          docType === '01'
+                            ? 'border-blue-600 bg-blue-50 text-blue-950 shadow-xs'
+                            : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between w-full gap-1">
+                          <span className="text-xs font-black">Factura Electrónica</span>
+                          <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-black ${
+                            docType === '01' ? 'bg-blue-600 text-white' : 'bg-blue-100 text-blue-800'
+                          }`}>
+                            FE
+                          </span>
+                        </div>
+                        <span className="text-[10px] text-slate-500 mt-0.5">Con datos fiscales del cliente</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Bloque de cliente para FE, Boleta >= 700 o si ya hay cliente adjunto */}
+                  {(docType === '01' || (isPe && docType === '03' && orderTotal >= 700) || Boolean(attachedCustomer)) && (
+                    <div
+                      className={`rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-2 ${
+                        needsCustomer
+                          ? 'border-amber-300 bg-amber-50 text-amber-900'
+                          : 'border-blue-200 bg-blue-50/50 text-slate-800'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        {attachedCustomer ? (
+                          <>
+                            <p className="text-xs font-bold truncate">{attachedCustomer.name || 'Sin nombre'}</p>
+                            <p className="text-[11px] font-mono text-slate-600 truncate">
+                              {attachedCustomer.identification || 'Sin identificación'}
+                              {attachedCustomer.email ? ` · ${attachedCustomer.email}` : ''}
+                            </p>
+                          </>
+                        ) : (
+                          <p className="text-xs font-semibold">
+                            {isPe && docType === '03'
+                              ? 'Boleta ≥ S/ 700.00 requiere identificación del cliente.'
+                              : `Agrega los datos del cliente para ${docHintLabel}.`}
+                          </p>
+                        )}
+                        {needsCustomer && attachedCustomer && (
+                          <p className="text-[10px] font-bold text-amber-800 mt-0.5">
+                            {isPe ? 'Faltan datos requeridos (RUC 11 díg. y razón social).' : 'Faltan cédula, nombre o correo válido.'}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={openCustomerModal}
+                        className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-[11px] font-extrabold text-blue-700 hover:bg-blue-50 cursor-pointer"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        {attachedCustomer ? 'Cambiar' : 'Agregar'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* 2.5 Tarjeta de Flota / Fidelidad (opcional) */}
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wide text-slate-700">
+                      <CreditCard className="w-3.5 h-3.5 text-blue-600" />
+                      Tarjeta de Flota / Fidelidad (opcional)
+                    </label>
+                    {selectedFleetCard && (
+                      <button
+                        type="button"
+                        onClick={clearFleetSelection}
+                        className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                      >
+                        Quitar
+                      </button>
+                    )}
+                  </div>
+
+                  {!selectedFleetCard ? (
+                    <div className="space-y-1.5">
+                      <div className="flex gap-1.5">
+                        <input
+                          value={fleetQuery}
+                          onChange={e => setFleetQuery(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleLookupFleetCard();
+                            }
+                          }}
+                          placeholder="Código, placa, RFID o titular..."
+                          className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={fleetSearching}
+                          onClick={() => void handleLookupFleetCard()}
+                          className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-slate-700 cursor-pointer"
+                        >
+                          {fleetSearching ? <Loader2 className="w-3 h-3 animate-spin" /> : <Search className="w-3 h-3" />}
+                          Buscar
+                        </button>
+                      </div>
+                      {fleetLookupError && (
+                        <p className="text-[10px] font-semibold text-amber-700">{fleetLookupError}</p>
+                      )}
+                      {fleetMatches.length > 0 && (
+                        <div className="max-h-36 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200 bg-white">
+                          {fleetMatches.map(c => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedFleetCard(c);
+                                setUseFleetCardPayment(c.card_type !== 'loyalty');
+                                setFleetMatches([]);
+                                setFleetLookupError(null);
+                              }}
+                              className="flex w-full items-center justify-between px-2.5 py-2 text-left text-xs hover:bg-blue-50 cursor-pointer"
+                            >
+                              <span className="truncate font-bold text-slate-800">
+                                <span className="font-mono">{c.card_code}</span> · {c.holder_name}
+                                {c.vehicle_plate ? ` (${c.vehicle_plate})` : ''}
+                              </span>
+                              <span className="ml-2 shrink-0 font-mono text-[10px] font-bold text-slate-600">
+                                {c.card_type === 'loyalty'
+                                  ? `${c.points_balance} pts`
+                                  : `${displayCur}${c.available_amount.toFixed(2)}`}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div
+                      className={`space-y-2 rounded-lg border p-2.5 text-xs ${
+                        selectedFleetCard.card_type === 'prepaid'
+                          ? 'border-emerald-200 bg-emerald-50/70'
+                          : selectedFleetCard.card_type === 'postpaid'
+                            ? 'border-blue-200 bg-blue-50/70'
+                            : 'border-amber-200 bg-amber-50/70'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-mono font-black text-slate-900 truncate">
+                            {selectedFleetCard.card_code} · {selectedFleetCard.holder_name}
+                          </p>
+                          <p className="text-[10px] text-slate-600">
+                            {selectedFleetCard.card_type === 'prepaid'
+                              ? `Prepago · Disponible: ${displayCur}${selectedFleetCard.available_amount.toFixed(2)}`
+                              : selectedFleetCard.card_type === 'postpaid'
+                                ? `Pospago (Crédito) · Disponible: ${displayCur}${selectedFleetCard.available_amount.toFixed(2)}`
+                                : `Fidelidad · ${selectedFleetCard.points_balance} pts (+${Math.max(1, Math.round(orderVolume * (selectedFleetCard.points_rate || 1)))} pts aprox.)`}
+                          </p>
+                        </div>
+                        {(selectedFleetCard.identification || selectedFleetCard.email) && (
+                          <button
+                            type="button"
+                            onClick={() => applyFleetCardToCustomer(selectedFleetCard)}
+                            className="shrink-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-blue-700 hover:bg-blue-50 cursor-pointer"
+                          >
+                            Usar p/ factura
+                          </button>
+                        )}
+                      </div>
+
+                      {selectedFleetCard.card_type !== 'loyalty' && (
+                        <label className="flex items-center gap-2 text-[11px] font-bold text-slate-800 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={useFleetCardPayment}
+                            onChange={e => setUseFleetCardPayment(e.target.checked)}
+                            className="cursor-pointer"
+                          />
+                          {selectedFleetCard.card_type === 'prepaid'
+                            ? 'Descontar del saldo Prepago'
+                            : 'Cargar a cuenta Pospago (Crédito)'}
+                        </label>
+                      )}
+
+                      {(selectedFleetCard.require_odometer || selectedFleetCard.card_type !== 'loyalty') && (
+                        <input
+                          value={fleetOdometer}
+                          onChange={e => setFleetOdometer(e.target.value)}
+                          placeholder={
+                            selectedFleetCard.require_odometer
+                              ? 'Kilometraje / Odómetro (obligatorio) *'
+                              : 'Kilometraje / Odómetro (opcional)'
+                          }
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none"
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* 3. Formas de pago */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[11px] font-extrabold uppercase tracking-wide text-slate-600">
+                      Forma de pago
+                    </label>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase">
+                      {isPe ? 'SUNAT PE' : 'Hacienda CR'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {activePaymentMethods.map(pm => {
+                      const isSelected = pm.id === selectedPaymentObj.id;
+                      const fiscalHint = isPe ? `SUNAT PE: ${pm.sunat_code}` : `Hacienda CR: ${pm.hacienda_code}`;
+                      return (
+                        <button
+                          key={pm.id}
+                          type="button"
+                          title={`${pm.name} (${fiscalHint})`}
+                          onClick={() => setSelectedPaymentId(pm.id)}
+                          className={`min-h-10 rounded-xl border-2 px-2.5 py-1.5 text-xs font-extrabold uppercase truncate cursor-pointer transition-all ${
+                            isSelected
+                              ? 'bg-gradient-to-r from-[#1d2cff] to-[#2563eb] border-[#2563eb] text-white shadow-xs'
+                              : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          {pm.short_label || pm.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 4. Desglose en efectivo */}
+                {isCashPayment && (
+                  <div className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/40 p-3.5">
+                    <div className="flex items-center gap-2 text-emerald-800">
+                      <Banknote className="w-4 h-4 shrink-0" />
+                      <label className="text-[11px] font-extrabold uppercase tracking-wide">
+                        ¿Con cuánto paga? ({displayCur})
+                      </label>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <input
+                        type="number"
+                        autoFocus
+                        min="0"
+                        step="any"
+                        value={cashReceived}
+                        onChange={e => setCashReceived(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' && missingCash === 0 && !submitting) {
+                            e.preventDefault();
+                            void confirmCheckout();
+                          }
+                        }}
+                        placeholder={`Ej. ${orderTotal.toFixed(2)} (vacío = exacto)`}
+                        className="w-full rounded-xl border-2 border-slate-200 bg-white px-4 py-2.5 font-mono text-xl font-black text-slate-900 focus:border-blue-500 focus:outline-none"
+                      />
+                      <div className="grid grid-cols-5 gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setCashReceived(orderTotal.toFixed(2))}
+                          className="rounded-lg border border-slate-200 bg-white py-1.5 text-[11px] font-extrabold text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer transition-colors"
+                        >
+                          Exacto
+                        </button>
+                        {quickCashBills.map(bill => (
+                          <button
+                            key={bill}
+                            type="button"
+                            onClick={() => setCashReceived(String(bill))}
+                            className="rounded-lg border border-slate-200 bg-white py-1.5 font-mono text-[11px] font-extrabold text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer transition-colors"
+                          >
+                            {bill >= 1000 ? `${bill / 1000}k` : bill}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Desglose claro: total, recibido y vuelto/faltante */}
+                    <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100 text-xs overflow-hidden">
+                      <div className="flex items-center justify-between px-3.5 py-2">
+                        <span className="font-semibold text-slate-500">Total a cobrar</span>
+                        <span className="font-mono font-bold text-slate-900">{displayCur}{orderTotal.toFixed(2)}</span>
+                      </div>
+                      <div className="flex items-center justify-between px-3.5 py-2">
+                        <span className="font-semibold text-slate-500">Monto recibido</span>
+                        <span className="font-mono font-bold text-slate-900">
+                          {displayCur}{(hasCashInput ? cashReceivedNum : orderTotal).toFixed(2)}
+                        </span>
+                      </div>
+                      <div
+                        className={`flex items-center justify-between px-3.5 py-2.5 ${
+                          missingCash > 0 ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-800'
+                        }`}
+                      >
+                        <span className="font-extrabold uppercase tracking-wide">
+                          {missingCash > 0 ? 'Faltante' : 'Vuelto / Cambio'}
+                        </span>
+                        <span className="font-mono text-lg font-black">
+                          {displayCur}{(missingCash > 0 ? missingCash : changeDue).toFixed(2)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* 5. Observaciones / Otros datos (TE/BV y FE) */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowObservationsBox(v => !v)}
+                    className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer hover:bg-slate-100/70 transition-colors"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileText className="w-4 h-4 text-slate-500 shrink-0" />
+                      <span className="text-[11px] font-extrabold uppercase tracking-wide text-slate-700 truncate">
+                        Observaciones / Otros datos (opcional)
+                      </span>
+                      {(validExtraFields.length > 0 || orderNotes.trim().length > 0) && (
+                        <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-black text-blue-800 shrink-0">
+                          {validExtraFields.length + (orderNotes.trim() ? 1 : 0)}
+                        </span>
+                      )}
+                    </div>
+                    {showObservationsBox ? (
+                      <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                    )}
+                  </button>
+
+                  {showObservationsBox && (
+                    <div className="px-3.5 pb-3.5 pt-2 space-y-2.5 border-t border-slate-200 bg-white">
+                      {/* Presets rápidos */}
+                      <div className="flex flex-wrap gap-1.5">
+                        {EXTRA_FIELD_PRESETS.map(preset => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => addExtraFieldRow(preset)}
+                            className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 px-2.5 py-1 text-[10px] font-bold text-slate-600 cursor-pointer transition-colors"
+                          >
+                            <Plus className="w-3 h-3" />
+                            {preset}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => addExtraFieldRow('')}
+                          className="inline-flex items-center gap-1 rounded-full border border-dashed border-blue-300 bg-blue-50/50 hover:bg-blue-100 px-2.5 py-1 text-[10px] font-bold text-blue-700 cursor-pointer transition-colors"
+                        >
+                          <Plus className="w-3 h-3" />
+                          Otro dato
+                        </button>
+                      </div>
+
+                      {/* Filas editables etiqueta / valor */}
+                      {orderExtraFields.length > 0 && (
+                        <div className="space-y-1.5">
+                          {orderExtraFields.map(row => (
+                            <div key={row.id} className="grid grid-cols-[120px_1fr_auto] sm:grid-cols-[140px_1fr_auto] gap-1.5 items-center">
+                              <input
+                                type="text"
+                                maxLength={60}
+                                value={row.label}
+                                onChange={e => updateExtraFieldRow(row.id, 'label', e.target.value)}
+                                placeholder="Dato (ej. Placa)"
+                                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
+                              />
+                              <input
+                                type="text"
+                                maxLength={200}
+                                value={row.value}
+                                onChange={e => updateExtraFieldRow(row.id, 'value', e.target.value)}
+                                placeholder="Valor"
+                                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => removeExtraFieldRow(row.id)}
+                                aria-label="Quitar dato adicional"
+                                className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-400 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Nota libre */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] font-bold text-slate-500">
+                          <span>Nota / observación adicional</span>
+                          <span className="font-mono">{orderNotes.length}/500</span>
+                        </div>
+                        <textarea
+                          rows={2}
+                          maxLength={500}
+                          value={orderNotes}
+                          onChange={e => setOrderNotes(e.target.value)}
+                          placeholder="Ej. Entregado a flotilla norte, orden #4582, detalle interno..."
+                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none resize-none"
+                        />
+                      </div>
+
+                      {observationsPreview && (
+                        <div className="rounded-lg border border-blue-100 bg-blue-50/50 px-2.5 py-1.5 text-[10px] text-slate-600">
+                          <span className="font-extrabold text-blue-800">En observaciones: </span>
+                          <span className="break-words">{observationsPreview}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {orderError && (
+                  <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+                    {orderError}
+                  </div>
+                )}
+              </div>
+
+              {/* Pie */}
+              <div className="flex items-center gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3 shrink-0">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => setCheckoutModalOpen(false)}
+                  className="flex-1 rounded-xl border border-slate-200 bg-white py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting || (isCashPayment && missingCash > 0)}
+                  onClick={() => void confirmCheckout()}
+                  className="flex-1 rounded-xl bg-gradient-to-r from-[#1d2cff] to-[#2563eb] py-2.5 text-xs font-extrabold text-white hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer inline-flex items-center justify-center gap-1.5"
+                >
+                  {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>Confirmar cobro · {docBadgeLabel}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ── Modal Convertir Tiquete/Boleta (03) a Factura Electrónica (01) ── */}
       {convertDoc && (() => {
@@ -2223,12 +3295,34 @@ export default function PosDashboardView({
                     />
                   )}
                 </div>
-                <input
-                  value={convertCustomer.address}
-                  onChange={e => setConvertCustomer(p => ({ ...p, address: e.target.value }))}
-                  placeholder="Dirección fiscal (opcional)"
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-                />
+                {docIsPe ? (
+                  <input
+                    value={convertCustomer.address}
+                    onChange={e => setConvertCustomer(p => ({ ...p, address: e.target.value }))}
+                    placeholder="Dirección fiscal (opcional)"
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                  />
+                ) : (
+                  <CrLocationSelect
+                    theme="light"
+                    valueMode="code"
+                    compact
+                    province={convertCustomer.province}
+                    canton={convertCustomer.canton}
+                    district={convertCustomer.district}
+                    otrasSenas={convertCustomer.otras_senas}
+                    onChange={next =>
+                      setConvertCustomer(p => ({
+                        ...p,
+                        province: next.province,
+                        canton: next.canton,
+                        district: next.district,
+                        otras_senas: next.otrasSenas,
+                        address: next.formattedAddress,
+                      }))
+                    }
+                  />
+                )}
                 {!docIsPe && (
                   convertCustomer.activities.length > 0 ? (
                     <select
@@ -2281,7 +3375,7 @@ export default function PosDashboardView({
 
       {/* ── Modal Cliente (estilo claro Facturación Orba) ── */}
       {customerModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-xs p-4" onClick={() => setCustomerModalOpen(false)}>
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/45 backdrop-blur-xs p-4" onClick={() => setCustomerModalOpen(false)}>
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl overflow-hidden" onClick={e => e.stopPropagation()}>
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
               <div>
@@ -2357,12 +3451,34 @@ export default function PosDashboardView({
                   />
                 )}
               </div>
-              <input
-                value={draftCustomer.address}
-                onChange={e => setDraftCustomer(p => ({ ...p, address: e.target.value }))}
-                placeholder="Dirección fiscal (opcional)"
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-              />
+              {isPe ? (
+                <input
+                  value={draftCustomer.address}
+                  onChange={e => setDraftCustomer(p => ({ ...p, address: e.target.value }))}
+                  placeholder="Dirección fiscal (opcional)"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+              ) : (
+                <CrLocationSelect
+                  theme="light"
+                  valueMode="code"
+                  compact
+                  province={draftCustomer.province}
+                  canton={draftCustomer.canton}
+                  district={draftCustomer.district}
+                  otrasSenas={draftCustomer.otras_senas}
+                  onChange={next =>
+                    setDraftCustomer(p => ({
+                      ...p,
+                      province: next.province,
+                      canton: next.canton,
+                      district: next.district,
+                      otras_senas: next.otrasSenas,
+                      address: next.formattedAddress,
+                    }))
+                  }
+                />
+              )}
               {!isPe && (
                 draftCustomer.activities.length > 0 ? (
                   <select
@@ -2447,6 +3563,26 @@ export default function PosDashboardView({
               <p className="mt-3 break-all rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[10px] text-slate-600">
                 Clave: {emittedDoc.doc.fiscal_key}
               </p>
+            )}
+            {emittedDoc.doc.dispensed_at && (
+              <div className="mt-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700 flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-600">Hora de despacho:</span>
+                <span className="font-mono font-bold text-slate-900">{emittedDoc.doc.dispensed_at}</span>
+              </div>
+            )}
+            {(emittedDoc.doc.observations || emittedDoc.doc.notes || (emittedDoc.doc.extra_fields?.length ?? 0) > 0) && (
+              <div className="mt-2.5 rounded-xl border border-blue-100 bg-blue-50/60 px-3 py-2 text-[11px] text-slate-700">
+                <span className="font-extrabold text-blue-900">Observaciones: </span>
+                <span className="break-words">
+                  {emittedDoc.doc.observations ||
+                    [
+                      ...(emittedDoc.doc.extra_fields || []).map(ef => `${ef.label}: ${ef.value}`),
+                      emittedDoc.doc.notes || '',
+                    ]
+                      .filter(Boolean)
+                      .join(' | ')}
+                </span>
+              </div>
             )}
             {emittedDoc.printOk === false && (
               <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
@@ -2575,111 +3711,184 @@ export default function PosDashboardView({
               </div>
             )}
 
-            <div className="flex-1 overflow-y-auto p-4 space-y-1.5 bg-slate-50/40">
-              {filteredModalLines.length === 0 ? (
-                <div className="py-10 text-center text-sm text-slate-400">
-                  No hay ventas pendientes para este producto.
-                </div>
-              ) : (
-                filteredModalLines.map(line => {
-                  const checked = salesModalDraftSet.has(line.id);
-                  const age = formatAgeMinutes(line.createdAt, nowMs);
-                  return (
+            <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50/40">
+              {/* Bloque 1: Por agregar */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                    Por agregar ({modalAvailableLines.length})
+                  </span>
+                  {modalAvailableLines.length > 1 && canCollect && (
                     <button
-                      key={line.id}
                       type="button"
-                      onClick={() => {
-                        setSalesModalDraftIds(prev =>
-                          prev.includes(line.id) ? prev.filter(id => id !== line.id) : [...prev, line.id],
-                        );
-                      }}
-                      className={`w-full flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left cursor-pointer transition-colors ${
-                        checked
-                          ? 'border-blue-400 bg-blue-50 text-blue-950'
-                          : 'border-slate-200 bg-white text-slate-800 hover:border-blue-200 hover:bg-blue-50/30'
-                      }`}
+                      onClick={addAllFilteredModalSales}
+                      className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-700 hover:bg-blue-100 cursor-pointer transition-colors"
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span
-                          className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 border ${
-                            checked
-                              ? 'bg-blue-600 border-blue-600 text-white'
-                              : 'bg-white border-slate-300 text-transparent'
-                          }`}
+                      <Plus className="w-3 h-3" />
+                      Agregar todas
+                    </button>
+                  )}
+                </div>
+
+                {modalAvailableLines.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-200 bg-white py-6 px-4 text-center text-xs font-medium text-slate-400">
+                    {filteredModalLines.length === 0
+                      ? 'No hay ventas pendientes para este producto.'
+                      : 'Todas las ventas de esta cara ya están en la orden.'}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {modalAvailableLines.map(line => {
+                      const age = formatAgeMinutes(line.createdAt, nowMs);
+                      return (
+                        <button
+                          key={line.id}
+                          type="button"
+                          disabled={!canCollect}
+                          onClick={() => addSaleToOrder(line.id)}
+                          className="group w-full flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-left text-slate-800 hover:border-blue-400 hover:bg-blue-50/50 active:scale-[0.995] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer transition-all shadow-2xs"
                         >
-                          <Check className="w-3.5 h-3.5" />
-                        </span>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-bold text-slate-700">
-                              <span className={`w-2 h-2 rounded-full ${NOZZLE_DOT(line.fuelType)}`} />
-                              {FUEL_LABEL(line.fuelType)}
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-bold text-slate-700">
+                                <span className={`w-2 h-2 rounded-full ${NOZZLE_DOT(line.fuelType)}`} />
+                                {FUEL_LABEL(line.fuelType)}
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-500">
+                                {line.volume.toFixed(2)} {curUnit}
+                              </span>
+                              <span className="font-mono text-[10px] text-slate-400">
+                                hace {age.label}
+                              </span>
+                            </div>
+                            <p className="text-[11px] font-mono text-slate-400 mt-0.5 truncate">
+                              {line.dateTime} · {line.id}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <span className="font-mono text-sm font-black text-slate-900">
+                              {displayCur}{line.amount.toFixed(2)}
                             </span>
-                            <span className="font-mono text-[11px] text-slate-500">
-                              {line.volume.toFixed(2)} {curUnit}
-                            </span>
-                            <span className="font-mono text-[10px] text-slate-400">
-                              hace {age.label}
+                            <span className="inline-flex items-center gap-1 rounded-lg bg-blue-600 group-hover:bg-blue-700 px-2.5 py-1.5 text-[11px] font-bold text-white transition-colors">
+                              <Plus className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Agregar</span>
+                              <ArrowRight className="w-3 h-3" />
                             </span>
                           </div>
-                          <p className="text-[11px] font-mono text-slate-400 mt-0.5 truncate">
-                            {line.dateTime} · {line.id}
-                          </p>
-                        </div>
-                      </div>
-                      <span className="font-mono text-sm font-black text-slate-900 shrink-0">
-                        {displayCur}{line.amount.toFixed(2)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Bloque 2: En la orden */}
+              <div className="space-y-2 border-t border-slate-200 pt-3">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-700">
+                      En la orden ({modalInOrderLines.length})
+                    </span>
+                    {modalInOrderLines.length > 0 && (
+                      <span className="font-mono text-xs font-black text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-2 py-0.5">
+                        {displayCur}{modalInOrderTotal.toFixed(2)}
                       </span>
+                    )}
+                  </div>
+                  {modalInOrderLines.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={removeAllPumpModalSales}
+                      className="text-[11px] font-bold text-rose-600 hover:text-rose-800 cursor-pointer"
+                    >
+                      Quitar todas
                     </button>
-                  );
-                })
-              )}
+                  )}
+                </div>
+
+                {modalInOrderLines.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-200 bg-white/70 py-4 px-4 text-center text-xs text-slate-400">
+                    Toca cualquier transacción arriba para agregarla a la orden.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {modalInOrderLines.map(line => {
+                      const age = formatAgeMinutes(line.createdAt, nowMs);
+                      return (
+                        <button
+                          key={line.id}
+                          type="button"
+                          onClick={() => removeSaleFromOrder(line.id)}
+                          title="Clic para quitar de la orden"
+                          className="group w-full flex items-center justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50/70 hover:bg-rose-50/60 hover:border-rose-300 px-3.5 py-2.5 text-left text-slate-900 active:scale-[0.995] cursor-pointer transition-all"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <CheckCircle2 className="w-4.5 h-4.5 text-emerald-600 group-hover:text-rose-500 shrink-0 transition-colors" />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-white px-1.5 py-0.5 text-[11px] font-bold text-slate-700">
+                                  <span className={`w-2 h-2 rounded-full ${NOZZLE_DOT(line.fuelType)}`} />
+                                  {FUEL_LABEL(line.fuelType)}
+                                </span>
+                                <span className="font-mono text-[11px] text-slate-600">
+                                  {line.volume.toFixed(2)} {curUnit}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400">
+                                  hace {age.label}
+                                </span>
+                              </div>
+                              <p className="text-[11px] font-mono text-slate-500 mt-0.5 truncate">
+                                {line.dateTime} · {line.id}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <span className="font-mono text-sm font-black text-emerald-900 group-hover:text-rose-700 transition-colors">
+                              {displayCur}{line.amount.toFixed(2)}
+                            </span>
+                            <span className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white group-hover:border-rose-200 group-hover:bg-rose-100 group-hover:text-rose-700 px-2 py-1 text-[11px] font-bold text-slate-600 transition-colors">
+                              <X className="w-3 h-3" />
+                              <span className="hidden sm:inline">Quitar</span>
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-white px-5 py-3 shrink-0">
               <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const filteredIds = filteredModalLines.map(l => l.id);
-                    const allSelected = filteredIds.length > 0 && filteredIds.every(id => salesModalDraftSet.has(id));
-                    setSalesModalDraftIds(prev => {
-                      if (allSelected) {
-                        const remove = new Set(filteredIds);
-                        return prev.filter(id => !remove.has(id));
-                      }
-                      const next = new Set(prev);
-                      filteredIds.forEach(id => next.add(id));
-                      return Array.from(next);
-                    });
-                  }}
-                  className="text-xs font-bold text-blue-600 hover:text-blue-800 cursor-pointer"
-                >
-                  {filteredModalLines.length > 0 && filteredModalLines.every(l => salesModalDraftSet.has(l.id))
-                    ? 'Quitar todas'
-                    : 'Seleccionar todas'}
-                </button>
                 <span className="text-xs font-semibold text-slate-500">
-                  {salesModalDraftIds.length} sel. ·{' '}
-                  <span className="font-mono font-black text-slate-900">{displayCur}{selectedModalTotal.toFixed(2)}</span>
+                  {modalInOrderLines.length} en orden ·{' '}
+                  <span className="font-mono font-black text-slate-900">{displayCur}{modalInOrderTotal.toFixed(2)}</span>
                 </span>
+                {!canCollect && (
+                  <span className="text-[11px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2 py-0.5">
+                    Sin permiso para cobrar
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setSalesModalPumpId(null)}
-                  className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="button"
-                  disabled={!canCollect}
-                  onClick={applySalesModalSelection}
-                  className="rounded-xl bg-gradient-to-r from-[#1d2cff] to-[#2563eb] px-4 py-2 text-xs font-extrabold text-white hover:opacity-95 disabled:opacity-50 cursor-pointer"
-                >
-                  Agregar a la orden
-                </button>
+                {modalInOrderLines.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setSalesModalPumpId(null)}
+                    className="rounded-xl bg-gradient-to-r from-[#1d2cff] to-[#2563eb] px-4 py-2 text-xs font-extrabold text-white hover:opacity-95 cursor-pointer"
+                  >
+                    Listo · Ir a cobrar
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setSalesModalPumpId(null)}
+                    className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  >
+                    Cerrar
+                  </button>
+                )}
               </div>
             </div>
           </div>

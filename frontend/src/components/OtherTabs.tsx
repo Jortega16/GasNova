@@ -7,8 +7,13 @@ import PumpSavedTotalsPanel from './PumpSavedTotalsPanel';
 import PumpAutomaticOperationPanel from './PumpAutomaticOperationPanel';
 import ReconciliationPanel from './ReconciliationPanel';
 import BillingSettingsSection from './BillingSettingsSection';
+import PaymentMethodsSection from './PaymentMethodsSection';
+import { CrLocationSelect } from './CrLocationSelect';
+import ShiftSalesHistoryView from './ShiftSalesHistoryView';
+import MonthlyAnalyticsView from './MonthlyAnalyticsView';
+import FleetCardsView from './FleetCardsView';
 import React, { useState, useEffect, useRef } from 'react';
-import { Transaction, PaymentMethod, DispenserState, FuelType, NozzleState } from '../types';
+import { Transaction, PaymentMethod, DispenserState, FuelType, NozzleState, ShiftDetails, TankState } from '../types';
 import { TrendingUp, CreditCard, HelpCircle, Star, ShieldCheck, Mail, ShieldAlert, Check, Terminal, Users, UserCheck, Plus, BarChart3, Database, Clock, DollarSign, Trash2, Edit2, Palette, Eye, Settings, RefreshCw, Printer, Scissors, FileText, Receipt, ChevronDown, ChevronUp, Save, Wifi, WifiOff, Download, Server, X } from 'lucide-react';
 import { api } from '../api';
 import type { PrintStation } from '../api/types';
@@ -64,6 +69,10 @@ interface OtherTabsProps {
   setThemeMode?: (theme: string) => void;
   dispensers?: DispenserState[];
   setDispensers?: React.Dispatch<React.SetStateAction<DispenserState[]>>;
+  tanks?: TankState[];
+  shiftDetails?: ShiftDetails;
+  currencySymbol?: string;
+  unitMeasure?: string;
   onSettingsChange?: () => void;
   onOpenWizard?: () => void;
 }
@@ -98,18 +107,14 @@ export default function OtherTabs({
   setThemeMode,
   dispensers = [],
   setDispensers,
+  tanks = [],
+  shiftDetails,
+  currencySymbol: currencySymbolProp,
+  unitMeasure: unitMeasureProp,
   onSettingsChange,
   onOpenWizard,
 }: OtherTabsProps) {
   
-  // States for Card management
-  const [fleetCards, setFleetCards] = useState([
-    { id: 'FC-9008-01', holder: 'DHL Logistics Transp.', limit: 5000, currentUsed: 1245.50, status: 'Active' },
-    { id: 'FC-3392-12', holder: 'FexEx Local Delivery', limit: 2500, currentUsed: 2190.00, status: 'Warning-Near-Limit' },
-    { id: 'FC-5521-08', holder: 'Coca-Cola Distribución', limit: 8000, currentUsed: 0.00, status: 'Active' },
-    { id: 'FC-1102-45', holder: 'Estafeta Courier', limit: 3000, currentUsed: 3100.00, status: 'Declined' },
-  ]);
-
   // States for TPV, API, and WebSocket connection parameters in Settings view.
   // El código de TPV es la misma identidad que "esta PC es la estación" (ver
   // printStation.ts) — una PC = un TPV = una estación de impresión.
@@ -138,7 +143,7 @@ export default function OtherTabs({
   // vivían solo en memoria de React y se perdían con cada refresh, obligando
   // a retiparlos cada vez.
   const [remoteServerIp, setRemoteServerIp] = useState(() => localStorage.getItem('gasnova_remoteServerIp') || '');
-  const [remoteServerPort, setRemoteServerPort] = useState(() => localStorage.getItem('gasnova_remoteServerPort') || '8083');
+  const [remoteServerPort, setRemoteServerPort] = useState(() => localStorage.getItem('gasnova_remoteServerPort') || '8002');
   const [remoteConnSaving, setRemoteConnSaving] = useState(false);
   const [remoteConnResult, setRemoteConnResult] = useState<'ok' | 'pending' | 'error' | null>(null);
   /** Cómo el PTS-2 empuja eventos hacia este backend: WebSocket (conexión
@@ -157,31 +162,6 @@ export default function OtherTabs({
   useEffect(() => {
     localStorage.setItem('gasnova_transportMode', transportMode);
   }, [transportMode]);
-
-  const [newCardHolder, setNewCardHolder] = useState('');
-  const [newCardLimit, setNewCardLimit] = useState('');
-  const [cardSuccess, setCardSuccess] = useState(false);
-
-  const handleCreateCard = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newCardHolder || !newCardLimit) return;
-    const limitNum = parseFloat(newCardLimit);
-    if (isNaN(limitNum) || limitNum <= 0) return;
-
-    const newCard = {
-      id: `FC-${Math.floor(1000 + Math.random() * 9000)}-${Math.floor(10 + Math.random() * 90)}`,
-      holder: newCardHolder,
-      limit: limitNum,
-      currentUsed: 0,
-      status: 'Active'
-    };
-
-    setFleetCards([newCard, ...fleetCards]);
-    setNewCardHolder('');
-    setNewCardLimit('');
-    setCardSuccess(true);
-    setTimeout(() => setCardSuccess(false), 3000);
-  };
 
   // States for custom payment methods creation
   const [newMethodName, setNewMethodName] = useState('');
@@ -204,7 +184,7 @@ export default function OtherTabs({
   const [thisStationId, setThisStationId] = useState<string>(getPrintStationId());
 
   // ── Printer / Template Settings state ─────────────────────────────────────
-  const [settingsTab, setSettingsTab] = useState<'general' | 'printer' | 'billing' | 'station' | 'equipment' | 'data' | 'connectivity'>('general');
+  const [settingsTab, setSettingsTab] = useState<'general' | 'printer' | 'billing' | 'payments' | 'station' | 'equipment' | 'data' | 'connectivity'>('general');
   const [equipmentSubTab, setEquipmentSubTab] = useState<'automatic' | 'totals' | 'mapping'>('automatic');
   const [generalSubTab, setGeneralSubTab] = useState<'rules' | 'payments' | 'appearance'>('rules');
   const [printerSubTab, setPrinterSubTab] = useState<'devices' | 'documents' | 'paper'>('devices');
@@ -223,14 +203,6 @@ export default function OtherTabs({
   const [stationDepartment, setStationDepartment] = useState('Guatemala');
   const [availablePrinters, setAvailablePrinters] = useState<string[]>([]);
   const [selectedPrinter, setSelectedPrinter]     = useState('');
-
-  // States for Closed Shifts filtering
-  const [shiftsHistory, setShiftsHistory] = useState<any[]>([]);
-  const [selectedShiftFilter, setSelectedShiftFilter] = useState<string>('');
-  const [shiftTrxList, setShiftTrxList] = useState<Transaction[]>([]);
-  const [loadingTrxs, setLoadingTrxs] = useState(false);
-  const [trxSearchQuery, setTrxSearchQuery] = useState('');
-  const [trxDateFilter, setTrxDateFilter] = useState('');
 
   // Config fields (loaded from backend on mount)
   const [pStationName,    setPStationName]    = useState('GASNOVA OUTLET');
@@ -341,37 +313,7 @@ export default function OtherTabs({
         }
       })
       .catch(() => {});
-
-    // Load closed shifts history
-    api.getShifts()
-      .then(res => {
-        if (res && res.ok && res.data) {
-          setShiftsHistory(res.data);
-        }
-      })
-      .catch(() => {});
   }, []);
-
-  // Update selected shift transactions dynamically
-  useEffect(() => {
-    if (!selectedShiftFilter) {
-      setShiftTrxList(transactions);
-      return;
-    }
-    setLoadingTrxs(true);
-    api.getShiftTransactions(selectedShiftFilter)
-      .then(res => {
-        if (res && res.ok && res.data) {
-          setShiftTrxList(res.data);
-        } else {
-          setShiftTrxList([]);
-        }
-      })
-      .catch(() => {
-        setShiftTrxList([]);
-      })
-      .finally(() => setLoadingTrxs(false));
-  }, [selectedShiftFilter, transactions]);
 
   // Evita que una carga BD pendiente pise un "Recuperar desde PTS-2" reciente
   const mappingLoadGenRef = useRef(0);
@@ -655,331 +597,33 @@ export default function OtherTabs({
 
   // Render selector depending on active tab ID
   switch (tabId) {
-    case 'transactions': {
-      const displayedTransactions = shiftTrxList.filter(t => {
-        // 1. Date filter
-        if (trxDateFilter) {
-          if (!t.dateTime.startsWith(trxDateFilter)) {
-            return false;
-          }
-        }
-        // 2. Search query filter
-        if (trxSearchQuery.trim()) {
-          const q = trxSearchQuery.toLowerCase();
-          const matchId = t.id.toLowerCase().includes(q);
-          const matchPump = t.pumpName.toLowerCase().includes(q);
-          const matchFuel = (fuelTypeTranslations[t.fuelType] || t.fuelType).toLowerCase().includes(q);
-          const matchPayment = (paymentTranslations[t.paymentType] || t.paymentType).toLowerCase().includes(q);
-          if (!matchId && !matchPump && !matchFuel && !matchPayment) {
-            return false;
-          }
-        }
-        return true;
-      });
-
+    case 'transactions':
       return (
-        <div className="bg-white rounded-xl shadow border border-neutral-300 p-6 space-y-6" id="daily-sales-history-view">
-          <div className="border-b border-neutral-200 pb-3 flex flex-wrap gap-4 items-center justify-between">
-            <div>
-              <h2 className="font-sans font-bold text-lg text-slate-800 flex items-center gap-2">
-                <TrendingUp className="w-5 h-5 text-[#355e9e]" />
-                Historial de Ventas Diarias por Turno
-              </h2>
-              <p className="text-xs text-slate-500 mt-1">Consulte el historial de ventas del turno actual o de turnos anteriores cerrados.</p>
-            </div>
-            
-            <div className="flex flex-wrap gap-2 items-center">
-              <span className="text-xs font-mono font-bold bg-[#355e9e] text-white px-3 py-1 rounded-full shadow-sm">
-                {displayedTransactions.length} {displayedTransactions.length === 1 ? 'Transacción' : 'Transacciones'}
-              </span>
-              <span className="text-xs font-mono font-bold bg-[#1b365d] text-white px-3 py-1 rounded-full shadow-sm">
-                Total Recaudado: {currencySymbol}{displayedTransactions.reduce((s,t) => s+t.amount, 0).toFixed(2)}
-              </span>
-            </div>
-          </div>
-
-          {/* Filtros de Búsqueda, Turno y Día */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 bg-slate-50 p-4 rounded-xl border border-neutral-200">
-            {/* Selector de Turno */}
-            <div>
-              <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">Turno</label>
-              <select
-                value={selectedShiftFilter}
-                onChange={e => setSelectedShiftFilter(e.target.value)}
-                className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none bg-white cursor-pointer font-bold"
-              >
-                <option value="">-- Turno Activo (Actual) --</option>
-                {shiftsHistory.map(s => (
-                  <option key={s.shift_id} value={s.shift_id}>
-                    {s.shift_id} - {s.operator_name} ({s.status === 'Active' ? 'Activo' : 'Cerrado'})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Selector por Día */}
-            <div>
-              <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">Filtrar por Día</label>
-              <input
-                type="date"
-                value={trxDateFilter}
-                onChange={e => setTrxDateFilter(e.target.value)}
-                className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none bg-white cursor-pointer"
-              />
-            </div>
-
-            {/* Búsqueda de Texto */}
-            <div>
-              <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">Buscar Transacción</label>
-              <input
-                type="text"
-                value={trxSearchQuery}
-                onChange={e => setTrxSearchQuery(e.target.value)}
-                placeholder="Ej: TRX-20, Cara 1, Efectivo, Regular..."
-                className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none bg-white"
-              />
-            </div>
-          </div>
-
-          <div className="overflow-x-auto relative">
-            {loadingTrxs && (
-              <div className="absolute inset-0 bg-white/70 flex items-center justify-center z-10">
-                <span className="text-xs font-sans font-bold text-slate-600 animate-pulse">Cargando transacciones del turno...</span>
-              </div>
-            )}
-            <table className="w-full text-left text-sm border-collapse" id="exhaustive-transactions-table">
-              <thead>
-                <tr className="bg-slate-100 text-xs font-sans font-bold border-b border-neutral-200 text-slate-700 uppercase tracking-wider">
-                  <th className="px-4 py-3">Código TRX</th>
-                  <th className="px-4 py-3">Fecha y Hora</th>
-                  <th className="px-4 py-3">Dispensador</th>
-                  <th className="px-4 py-3">Grado Combustible</th>
-                  <th className="px-4 py-3 text-right">Volumen ({unitMeasure === 'Galones' ? 'Gal' : 'L'})</th>
-                  <th className="px-4 py-3 text-right">Importe Cobrado</th>
-                  <th className="px-4 py-3 text-right">Método de Pago</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-neutral-200 font-sans">
-                {displayedTransactions.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center text-xs font-bold text-red-500 bg-red-50/30">
-                      ⚠ Turno sin transacciones.
-                    </td>
-                  </tr>
-                ) : (
-                  displayedTransactions.map((t) => (
-                    <tr key={t.id} className="hover:bg-slate-50 transition-colors">
-                      <td className="px-4 py-3 font-mono text-xs font-bold text-slate-600">{t.id}</td>
-                      <td className="px-4 py-3 text-xs text-slate-500">{t.dateTime}</td>
-                      <td className="px-4 py-3 text-xs font-mono text-slate-800 font-bold">{t.pumpName}</td>
-                      <td className="px-4 py-3 font-semibold text-slate-800">{fuelTypeTranslations[t.fuelType] || t.fuelType}</td>
-                      <td className="px-4 py-3 text-right font-mono font-medium text-slate-600">{t.volume.toFixed(3)} {unitMeasure === 'Galones' ? 'G' : 'L'}</td>
-                      <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">{currencySymbol}{t.amount.toFixed(2)}</td>
-                      <td className="px-4 py-3 text-right text-xs">
-                        <span className={`px-2 py-0.5 rounded font-mono font-bold ${
-                          t.paymentType === 'Cash' ? 'bg-green-100 text-green-800' : 'bg-blue-100 text-blue-800'
-                        }`}>
-                          {paymentTranslations[t.paymentType] || t.paymentType}
-                        </span>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <ShiftSalesHistoryView
+          transactions={transactions}
+          dispensers={dispensers}
+          tanks={tanks}
+          shiftDetails={shiftDetails}
+          currencySymbol={currencySymbolProp || currencySymbol}
+          unitMeasure={unitMeasureProp || unitMeasure}
+        />
       );
-    }
 
     case 'monthlySummary':
       return (
-        <div className="bg-white rounded-xl shadow border border-neutral-300 p-6 space-y-6" id="monthly-summary-performance-view">
-          <div className="border-b border-neutral-200 pb-3">
-            <h2 className="font-sans font-bold text-lg text-slate-800 flex items-center gap-2">
-              <BarChart3 className="w-5 h-5 text-[#355e9e]" />
-              Resumen de Desempeño Mensual (Analytics)
-            </h2>
-            <p className="text-xs text-slate-500 mt-1">Análisis histórico agregado para toma de decisiones de inventario y precios.</p>
-          </div>
-
-          {/* Quick metric grids */}
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="bg-[#1b365d]/5 border border-[#355e9e]/30 rounded-lg p-4 text-center">
-              <span className="text-xs text-[#355e9e] font-sans font-extrabold uppercase">Ventas de Regular</span>
-              <p className="text-2xl font-mono font-bold text-slate-800 mt-1">32,450.50 G</p>
-              <span className="text-[10px] text-green-700 font-semibold font-sans">↑ +4.2% mes anterior</span>
-            </div>
-            <div className="bg-amber-600/5 border border-amber-600/30 rounded-lg p-4 text-center">
-              <span className="text-xs text-amber-700 font-sans font-extrabold uppercase">Ventas de Premium</span>
-              <p className="text-2xl font-mono font-bold text-slate-800 mt-1">8,124.90 G</p>
-              <span className="text-[10px] text-[#355e9e] font-sans font-semibold">→ Estable</span>
-            </div>
-            <div className="bg-emerald-600/5 border border-emerald-600/30 rounded-lg p-4 text-center">
-              <span className="text-xs text-emerald-700 font-sans font-extrabold uppercase">Ventas de Diesel</span>
-              <p className="text-2xl font-mono font-bold text-slate-800 mt-1">14,930.30 G</p>
-              <span className="text-[10px] text-green-700 font-sans font-semibold">↑ +12.5% aumento flota</span>
-            </div>
-            <div className="bg-neutral-800/5 border border-neutral-800/30 rounded-lg p-4 text-center">
-              <span className="text-xs text-slate-600 font-sans font-extrabold uppercase">Facturación Total</span>
-              <p className="text-2xl font-mono font-bold text-slate-950 mt-1">$238,459.00</p>
-              <span className="text-[10px] text-green-700 font-sans font-semibold">↑ Margen Neto: 18.5%</span>
-            </div>
-          </div>
-
-          {/* Graphical Analytics (Clean pure-SVG render line charting to prevent dynamic library import breaks) */}
-          <div className="bg-slate-50 border border-neutral-200 rounded-xl p-5" id="monthly-trend-pure-svg-chart">
-            <h3 className="font-sans font-semibold text-xs text-slate-500 mb-4 uppercase tracking-wider">Histórico de Ventas Semanales (Mayo 2026)</h3>
-            
-            <div className="w-full h-44 flex items-end justify-between px-4 pt-4 border-b border-slate-300 relative">
-              
-              {/* Graphic background horizontal gridlines */}
-              <div className="absolute inset-x-0 top-0 h-px bg-slate-200" />
-              <div className="absolute inset-x-0 bottom-1/4 h-px bg-slate-200" />
-              <div className="absolute inset-x-0 bottom-1/2 h-px bg-slate-200" />
-              <div className="absolute inset-x-0 bottom-3/4 h-px bg-slate-200" />
-
-              {/* Bar 1 */}
-              <div className="flex flex-col items-center flex-1 group">
-                <span className="text-[10px] font-mono font-bold text-[#355e9e] bg-white px-1 border rounded shadow scale-0 group-hover:scale-100 transition-all mb-1 absolute bottom-[110px]">$45K</span>
-                <div className="w-12 bg-[#355e9e] rounded-t-sm h-24 shadow transition-all duration-300 group-hover:opacity-85" />
-                <span className="text-[10px] font-sans text-slate-500 mt-2">Semana 1</span>
-              </div>
-
-              {/* Bar 2 */}
-              <div className="flex flex-col items-center flex-1 group">
-                <span className="text-[10px] font-mono font-bold text-[#355e9e] bg-white px-1 border rounded shadow scale-0 group-hover:scale-100 transition-all mb-1 absolute bottom-[135px]">$58K</span>
-                <div className="w-12 bg-[#1b365d] rounded-t-sm h-32 shadow transition-all duration-300 group-hover:opacity-85" />
-                <span className="text-[10px] font-sans text-slate-500 mt-2">Semana 2</span>
-              </div>
-
-              {/* Bar 3 */}
-              <div className="flex flex-col items-center flex-1 group">
-                <span className="text-[10px] font-mono font-bold text-[#355e9e] bg-white px-1 border rounded shadow scale-0 group-hover:scale-100 transition-all mb-1 absolute bottom-[120px]">$52K</span>
-                <div className="w-12 bg-[#355e9e] rounded-t-sm h-28 shadow transition-all duration-300 group-hover:opacity-85" />
-                <span className="text-[10px] font-sans text-slate-500 mt-2">Semana 3</span>
-              </div>
-
-              {/* Bar 4 */}
-              <div className="flex flex-col items-center flex-1 group">
-                <span className="text-[10px] font-mono font-bold text-[#355e9e] bg-white px-1 border rounded shadow scale-0 group-hover:scale-100 transition-all mb-1 absolute bottom-[150px]">$72K</span>
-                <div className="w-12 bg-[#1b365d] rounded-t-sm h-36 shadow transition-all duration-300 group-hover:opacity-85" />
-                <span className="text-[10px] font-sans text-slate-500 mt-2">Semana 4 (Cierre)</span>
-              </div>
-
-            </div>
-          </div>
-        </div>
+        <MonthlyAnalyticsView
+          tanks={tanks}
+          currencySymbol={currencySymbolProp || currencySymbol}
+          unitMeasure={unitMeasureProp || unitMeasure}
+        />
       );
 
     case 'cards':
       return (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6" id="fleet-card-management-grid">
-          
-          {/* Card directory table (8 cols) */}
-          <div className="col-span-1 lg:col-span-9 bg-white rounded-xl shadow border border-neutral-300 p-6 space-y-4">
-            <div className="border-b border-neutral-200 pb-3 flex items-center justify-between">
-              <div>
-                <h2 className="font-sans font-bold text-lg text-slate-800 flex items-center gap-2">
-                  <CreditCard className="w-5 h-5 text-[#355e9e]" />
-                  Gestión de Tarjetas y Control de Flotas
-                </h2>
-                <p className="text-xs text-slate-500 mt-1">Consulte el saldo, estado e historial crediticio de transportadores corporativos autorizados.</p>
-              </div>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm border-collapse" id="fleet-cards-table">
-                <thead>
-                  <tr className="bg-slate-100 text-xs font-sans font-bold border-b border-neutral-200 text-slate-700 uppercase tracking-wider">
-                    <th className="px-4 py-3">Código Tarjeta</th>
-                    <th className="px-4 py-3">Titular Corporativo</th>
-                    <th className="px-4 py-3 text-right">Límite Mensual</th>
-                    <th className="px-4 py-3 text-right">Consumido</th>
-                    <th className="px-4 py-3 text-center">Estado</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-200 font-sans">
-                  {fleetCards.map((card) => (
-                    <tr key={card.id} className="hover:bg-slate-50">
-                      <td className="px-4 py-3 font-mono text-xs font-bold text-slate-700">{card.id}</td>
-                      <td className="px-4 py-3 font-semibold text-slate-800">{card.holder}</td>
-                      <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">{currencySymbol}{card.limit.toFixed(2)}</td>
-                      <td className="px-4 py-3 text-right font-mono text-slate-600">{currencySymbol}{card.currentUsed.toFixed(2)}</td>
-                      <td className="px-4 py-3 text-center">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
-                          card.status === 'Active' ? 'bg-green-100 text-green-700' :
-                          card.status === 'Warning-Near-Limit' ? 'bg-amber-100 text-amber-700' : 'bg-red-100 text-red-700'
-                        }`}>
-                          {card.status === 'Active' ? 'Activo' : card.status === 'Warning-Near-Limit' ? 'Límite Cercano' : card.status === 'Declined' ? 'Rechazado' : card.status}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Fleet action panel (3 cols) */}
-          <div className="col-span-1 lg:col-span-3">
-            <div className="bg-[#191c1e] text-white rounded-xl border border-slate-800 p-5 space-y-4 shadow-md">
-              <div className="border-b border-slate-800 pb-3">
-                <h3 className="font-sans font-bold text-sm uppercase tracking-wider text-white flex items-center gap-1.5">
-                  <UserCheck className="w-4 h-4 text-[#93b9ff]" />
-                  Registrar Tarjeta Corporativa
-                </h3>
-                <p className="text-[11px] text-[#87a0cd] font-sans mt-1 leading-relaxed">
-                  Autoriza una nueva tarjeta de flotilla de crédito pre-aprobado para cobros automáticos directos.
-                </p>
-              </div>
-
-              <form onSubmit={handleCreateCard} className="space-y-4" id="fleet-card-creation-form">
-                <div>
-                  <label className="block text-[11px] font-medium text-[#87a0cd] mb-1 font-sans">
-                    Nombre Empresa / Chofer
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={newCardHolder}
-                    onChange={(e) => setNewCardHolder(e.target.value)}
-                    placeholder="e.g. Sabritas S.A. de C.V."
-                    className="w-full bg-[#1b365d]/40 border border-[#355e9e] rounded p-2 text-xs text-white placeholder-slate-500 focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-[#87a0cd] mb-1 font-sans">
-                    Límite Mensual Autorizado ($)
-                  </label>
-                  <input
-                    type="number"
-                    step="500"
-                    required
-                    value={newCardLimit}
-                    onChange={(e) => setNewCardLimit(e.target.value)}
-                    placeholder="e.g. 5000"
-                    className="w-full bg-[#1b365d]/40 border border-[#355e9e] rounded p-2 text-xs text-white placeholder-slate-500 font-mono focus:outline-none"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  className="w-full bg-[#355e9e] hover:bg-[#355e9e]/80 text-white font-sans font-bold text-xs py-2.5 px-3 rounded text-center cursor-pointer transition-all border border-[#93b9ff]/30 shadow"
-                >
-                  Registrar Tarjeta Flota
-                </button>
-              </form>
-
-              {cardSuccess && (
-                <div className="bg-[#2E7D32]/20 border border-[#4CAF50]/30 rounded p-2 text-center text-xs text-[#4CAF50] font-sans animate-pulse">
-                  ✓ Tarjeta de flota validada y autorizada correctamente.
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <FleetCardsView
+          currencySymbol={currencySymbolProp || currencySymbol}
+          unitMeasure={unitMeasureProp || unitMeasure}
+        />
       );
 
     case 'settings': {
@@ -1174,6 +818,7 @@ export default function OtherTabs({
                   { id: 'connectivity', label: 'Conectividad', hint: 'API y PTS-2', icon: RefreshCw },
                   { id: 'data', label: 'Datos', hint: 'Conciliación y unidades', icon: ShieldCheck },
                   { id: 'billing', label: 'Facturación', hint: 'Orba CR / PE', icon: Receipt },
+                  { id: 'payments', label: 'Métodos de Pago', hint: 'Hacienda y SUNAT', icon: CreditCard },
                   { id: 'printer', label: 'Impresión', hint: 'POS, tickets y cortes', icon: Printer },
                 ].map((tab) => {
                   const Icon = tab.icon;
@@ -1305,7 +950,9 @@ export default function OtherTabs({
 
           {settingsTab === 'billing' && <BillingSettingsSection />}
 
-          {!['equipment', 'data', 'billing'].includes(settingsTab) && (
+          {settingsTab === 'payments' && <PaymentMethodsSection />}
+
+          {!['equipment', 'data', 'billing', 'payments'].includes(settingsTab) && (
           <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 sm:p-6">
             <div className="border-b border-neutral-200 pb-3 flex flex-wrap gap-4 items-center justify-between">
               <div>
@@ -2078,38 +1725,66 @@ export default function OtherTabs({
                     />
                   </div>
 
-                  <div>
-                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">Departamento / Estado</label>
-                    <input
-                      type="text"
-                      value={stationDepartment}
-                      onChange={e => setStationDepartment(e.target.value)}
-                      placeholder="Departamento"
-                      className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-400 bg-slate-50"
-                    />
-                  </div>
+                  {(() => {
+                    const cNorm = stationCountry.trim().toLowerCase();
+                    const isCostaRica = cNorm === 'costa rica' || cNorm === 'cr';
+                    if (isCostaRica) {
+                      return (
+                        <div className="md:col-span-2">
+                          <CrLocationSelect
+                            theme="light"
+                            valueMode="name"
+                            showOtrasSenas={false}
+                            showPreview={false}
+                            province={stationDepartment}
+                            canton={stationCanton}
+                            district={stationCity}
+                            onChange={next => {
+                              setStationDepartment(next.province);
+                              setStationCanton(next.canton);
+                              setStationCity(next.district);
+                            }}
+                          />
+                        </div>
+                      );
+                    }
+                    return (
+                      <>
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">Departamento / Estado</label>
+                          <input
+                            type="text"
+                            value={stationDepartment}
+                            onChange={e => setStationDepartment(e.target.value)}
+                            placeholder="Departamento"
+                            className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-400 bg-slate-50"
+                          />
+                        </div>
 
-                  <div>
-                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">Ciudad</label>
-                    <input
-                      type="text"
-                      value={stationCity}
-                      onChange={e => setStationCity(e.target.value)}
-                      placeholder="Ciudad"
-                      className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-400 bg-slate-50"
-                    />
-                  </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">Ciudad</label>
+                          <input
+                            type="text"
+                            value={stationCity}
+                            onChange={e => setStationCity(e.target.value)}
+                            placeholder="Ciudad"
+                            className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-400 bg-slate-50"
+                          />
+                        </div>
 
-                  <div>
-                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">Cantón / Municipio</label>
-                    <input
-                      type="text"
-                      value={stationCanton}
-                      onChange={e => setStationCanton(e.target.value)}
-                      placeholder="Cantón"
-                      className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-400 bg-slate-50"
-                    />
-                  </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">Cantón / Municipio</label>
+                          <input
+                            type="text"
+                            value={stationCanton}
+                            onChange={e => setStationCanton(e.target.value)}
+                            placeholder="Cantón"
+                            className="w-full border border-neutral-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-400 bg-slate-50"
+                          />
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
 
                 <div className="bg-slate-50 border border-neutral-200 rounded-lg p-3 text-xs">
@@ -2747,112 +2422,24 @@ export default function OtherTabs({
               </div>
             </div>
 
-            {/* NEW Customizable Payment methods section (6 columns) */}
-            <div className="col-span-1 lg:col-span-6 bg-white rounded-xl shadow border border-neutral-300 p-6 space-y-4">
-              <div>
+            {/* Acceso directo a Métodos de Pago persistentes (Hacienda CR / SUNAT PE) */}
+            <div className="col-span-1 lg:col-span-6 bg-white rounded-xl shadow border border-neutral-300 p-6 flex flex-col justify-between gap-4">
+              <div className="space-y-2">
                 <h3 className="font-extrabold text-sm text-slate-800 flex items-center gap-2 border-b pb-2">
-                  <CreditCard className="w-4 h-4 text-emerald-600" />
-                  Métodos de Pago de la Terminal (Personalizables)
+                  <CreditCard className="w-4 h-4 text-blue-600" />
+                  Métodos de Pago · Hacienda CR y SUNAT PE
                 </h3>
-                <p className="text-[11px] text-slate-500">Configure los canales de pago activos en pista o añada sus canales locales (VISA, MasterCard, Yappy, Nequi...).</p>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Los botones de pago de <strong>GasNova · Caja</strong> ahora se administran desde una sección dedicada donde cada método queda guardado en la base de datos y asociado a su código oficial de <strong>Hacienda Costa Rica (v4.4)</strong> y <strong>SUNAT Perú (Catálogo 59)</strong>.
+                </p>
               </div>
-
-              {/* Add Custom Payment Method Form */}
-              <form onSubmit={handleAddCustomPayment} className="bg-slate-50 border border-neutral-200 p-3 rounded-lg space-y-2.5">
-                <span className="font-bold text-[10px] uppercase text-slate-705 block tracking-wider">Añadir Nuevo Canal de Pago</span>
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <div className="sm:col-span-6">
-                    <input
-                      type="text"
-                      placeholder="Nombre (ej: Nequi, DeltaCard, etc.)"
-                      value={newMethodName}
-                      onChange={(e) => setNewMethodName(e.target.value)}
-                      className="w-full bg-white border border-neutral-300 rounded px-2 py-1 text-xs text-slate-800 font-semibold focus:outline-none focus:border-[#355e9e]"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <select
-                      value={newMethodEmoji}
-                      onChange={(e) => setNewMethodEmoji(e.target.value)}
-                      className="w-full bg-white border border-neutral-300 rounded px-1.5 py-1 text-xs text-slate-800 font-semibold focus:outline-none"
-                    >
-                      <option value="💳">💳</option>
-                      <option value="💵">💵</option>
-                      <option value="🏦">🏦</option>
-                      <option value="📱">📱</option>
-                      <option value="⚡">⚡</option>
-                      <option value="🚚">🚚</option>
-                      <option value="🪙">🪙</option>
-                      <option value="🔒">🔒</option>
-                    </select>
-                  </div>
-                  <div className="sm:col-span-4">
-                    <button
-                      type="submit"
-                      className="w-full bg-[#1b365d] hover:bg-[#1b365d]/90 text-white font-sans font-bold text-xs py-1 px-3 rounded flex items-center justify-center gap-1 transition-all cursor-pointer shadow-sm"
-                    >
-                      <Plus className="w-3.5 h-3.5 text-white shrink-0" />
-                      <span>Agregar</span>
-                    </button>
-                  </div>
-                </div>
-              </form>
-
-              {/* Grid of active editable payment modes */}
-              <div className="space-y-2 max-h-[280px] overflow-y-auto pr-1">
-                {paymentMethods.map((pm) => (
-                  <div 
-                    key={pm.id}
-                    className={`p-2 px-3 rounded-lg border transition-all flex items-center justify-between ${
-                      pm.enabled
-                        ? 'bg-emerald-500/5 border-emerald-500 text-slate-900 shadow-sm'
-                        : 'bg-slate-50 border-neutral-200 text-slate-400 grayscale'
-                    }`}
-                  >
-                    <div className="flex items-center gap-3 flex-1">
-                      <span className="text-lg shrink-0">{pm.emoji}</span>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-extrabold text-xs text-slate-800 truncate">{pm.name}</span>
-                          {pm.isCustom && (
-                            <span className="bg-amber-100 text-amber-900 text-[8px] font-bold px-1 rounded uppercase tracking-wide">Personalizado</span>
-                          )}
-                        </div>
-                        <span className="text-[9px] text-slate-400 block font-normal">ID Canal: {pm.id}</span>
-                      </div>
-                    </div>
-
-                    <div className="shrink-0 flex items-center gap-2">
-                      {/* Active/Inactive Toggle Button */}
-                      <button
-                        type="button"
-                        onClick={() => togglePaymentMethod(pm.id)}
-                        className={`text-[9.5px] font-bold uppercase tracking-wider px-2 py-0.5 rounded font-mono cursor-pointer transition-colors ${
-                          pm.enabled ? 'bg-emerald-600 hover:bg-emerald-700 text-white' : 'bg-slate-200 hover:bg-slate-300 text-slate-600'
-                        }`}
-                      >
-                        {pm.enabled ? 'Activo ✓' : 'Habilitar'}
-                      </button>
-
-                      {/* Custom Delete Button */}
-                      {pm.isCustom && (
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteCustomPayment(pm.id)}
-                          className="p-1 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded transition-colors"
-                          title="Eliminar método de pago personalizado"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-              
-              <p className="text-[10px] text-[#355e9e] font-sans italic bg-blue-50 p-2.5 rounded border border-blue-150 leading-tight">
-                ⚠️ <b>Habilitación Automática:</b> Los métodos de pago marcados como "Activo" se incorporarán instantáneamente como botones dinámicos en la selección de checkout de las caras.
-              </p>
+              <button
+                type="button"
+                onClick={() => setSettingsTab('payments')}
+                className="w-full rounded-xl bg-gradient-to-r from-[#1d2cff] to-[#2563eb] hover:opacity-95 text-white font-sans font-extrabold text-xs py-2.5 px-4 cursor-pointer shadow-sm transition-opacity"
+              >
+                Configurar Métodos de Pago (Hacienda / SUNAT) →
+              </button>
             </div>
 
           </div>

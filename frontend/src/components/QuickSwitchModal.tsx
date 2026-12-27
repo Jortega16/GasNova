@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from "react";
-import { Delete } from "lucide-react";
+import React, { useState, useEffect } from "react";
+import { Delete, KeyRound } from "lucide-react";
 import type { UserProfile } from "../types";
 import { api } from "../api";
 import { setAuthSession } from "../auth";
@@ -10,6 +10,14 @@ interface QuickSwitchModalProps {
   onSwitchSuccess: (user: UserProfile) => void;
 }
 
+interface ForcedSwitchPinState {
+  user: UserProfile;
+  currentPin: string;
+  token: string;
+  phase: "new" | "confirm";
+  newPin: string;
+}
+
 export default function QuickSwitchModal({
   pendingSwitchUser,
   onClose,
@@ -17,35 +25,102 @@ export default function QuickSwitchModal({
 }: QuickSwitchModalProps) {
   const [pin, setPin] = useState("");
   const [error, setError] = useState("");
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [forcedChange, setForcedChange] = useState<ForcedSwitchPinState | null>(null);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (pendingSwitchUser) {
       setPin("");
       setError("");
+      setForcedChange(null);
+      setSaving(false);
     }
   }, [pendingSwitchUser]);
 
   useEffect(() => {
-    if (pin.length === 4) {
-      const t = setTimeout(() => handleSubmit(), 150);
+    if (pin.length === 4 && !saving) {
+      const t = setTimeout(() => {
+        if (forcedChange) {
+          handleForcedSubmit(pin);
+        } else {
+          handleSubmit();
+        }
+      }, 150);
       return () => clearTimeout(t);
     }
-  }, [pin]);
+  }, [pin, forcedChange, saving]);
+
+  const handleForcedSubmit = async (value: string) => {
+    if (!forcedChange) return;
+
+    if (forcedChange.phase === "new") {
+      if (value === forcedChange.currentPin) {
+        setError("El nuevo PIN debe ser diferente al PIN actual.");
+        setPin("");
+        return;
+      }
+      setForcedChange({ ...forcedChange, phase: "confirm", newPin: value });
+      setPin("");
+      setError("");
+      return;
+    }
+
+    if (value !== forcedChange.newPin) {
+      setError("Los códigos PIN no coinciden. Intente de nuevo.");
+      setPin("");
+      return;
+    }
+
+    setSaving(true);
+    const res = await api.changeOwnPin(forcedChange.currentPin, value, forcedChange.token);
+    setSaving(false);
+    if (res.ok && res.data) {
+      const data = res.data;
+      const updatedUser: UserProfile = {
+        ...forcedChange.user,
+        id: data.id || forcedChange.user.id,
+        name: data.name || forcedChange.user.name,
+        username: data.username || forcedChange.user.username,
+        role: (data.role as UserProfile["role"]) || forcedChange.user.role,
+        avatar: data.avatar || forcedChange.user.avatar,
+        status: (data.status as UserProfile["status"]) || forcedChange.user.status,
+        must_change_pin: false,
+      };
+      const finalToken = data.token || forcedChange.token;
+      if (finalToken) {
+        setAuthSession(finalToken, {
+          id: updatedUser.id,
+          name: updatedUser.name,
+          username: updatedUser.username,
+          role: updatedUser.role,
+          avatar: updatedUser.avatar,
+          must_change_pin: false,
+        });
+      }
+      onSwitchSuccess(updatedUser);
+    } else {
+      setError(
+        res.error?.replace(/^API error \(\d+\):\s*/, "") || "No se pudo actualizar el PIN."
+      );
+      setPin("");
+    }
+  };
 
   const handleSubmit = async () => {
     if (!pendingSwitchUser) return;
 
+    if (forcedChange) {
+      if (pin.length === 4) {
+        await handleForcedSubmit(pin);
+      } else {
+        setError("Ingrese exactamente 4 dígitos.");
+      }
+      return;
+    }
+
     const res = await api.verifyUserPin(pendingSwitchUser.username, pin);
     if (res.ok && res.data) {
-      const session = res.data as {
-        token?: string;
-        id?: string;
-        name?: string;
-        username?: string;
-        role?: string;
-        avatar?: string;
-      };
+      const session = res.data as Partial<UserProfile> & { token?: string };
       const switchedUser: UserProfile = {
         ...pendingSwitchUser,
         id: session.id || pendingSwitchUser.id,
@@ -53,7 +128,24 @@ export default function QuickSwitchModal({
         username: session.username || pendingSwitchUser.username,
         role: (session.role as UserProfile["role"]) || pendingSwitchUser.role,
         avatar: session.avatar || pendingSwitchUser.avatar,
+        status: (session.status as UserProfile["status"]) || pendingSwitchUser.status,
+        must_change_pin: Boolean(session.must_change_pin),
       };
+
+      // No sobrescribir la sesión actual hasta completar el cambio obligatorio
+      if (switchedUser.must_change_pin) {
+        setForcedChange({
+          user: switchedUser,
+          currentPin: pin,
+          token: session.token || "",
+          phase: "new",
+          newPin: "",
+        });
+        setPin("");
+        setError("");
+        return;
+      }
+
       if (session.token) {
         setAuthSession(session.token, {
           id: switchedUser.id,
@@ -61,6 +153,7 @@ export default function QuickSwitchModal({
           username: switchedUser.username,
           role: switchedUser.role,
           avatar: switchedUser.avatar,
+          must_change_pin: false,
         });
       }
       onSwitchSuccess(switchedUser);
@@ -90,12 +183,25 @@ export default function QuickSwitchModal({
             {pendingSwitchUser.avatar}
           </span>
           <h3 className="font-sans font-extrabold text-base text-slate-800">
-            Clave de Seguridad Relevo
+            {forcedChange ? "Cambio Obligatorio de PIN" : "Clave de Seguridad Relevo"}
           </h3>
           <p className="text-xs text-slate-500 mt-1">
-            Ingrese el PIN de {pendingSwitchUser.name} para relevar la sesión.
+            {forcedChange
+              ? forcedChange.phase === "new"
+                ? `Crea un nuevo PIN personal de 4 dígitos para ${pendingSwitchUser.name}.`
+                : "Confirma tu nuevo PIN personal de 4 dígitos."
+              : `Ingrese el PIN de ${pendingSwitchUser.name} para relevar la sesión.`}
           </p>
         </div>
+
+        {forcedChange && (
+          <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 flex items-start gap-2 text-left">
+            <KeyRound className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <p className="text-[11px] text-amber-900 leading-snug">
+              Paso {forcedChange.phase === "new" ? "1" : "2"} de 2. Debe ser diferente al PIN anterior. Si cancelas, permanecerá la sesión actual.
+            </p>
+          </div>
+        )}
 
         <div className="flex items-center justify-center gap-2.5 py-1">
           {[0, 1, 2, 3].map((idx) => (
@@ -116,6 +222,21 @@ export default function QuickSwitchModal({
           </p>
         )}
 
+        {forcedChange?.phase === "confirm" && !error && (
+          <div className="text-center">
+            <button
+              type="button"
+              onClick={() => {
+                setForcedChange({ ...forcedChange, phase: "new", newPin: "" });
+                setPin("");
+              }}
+              className="text-[10px] text-[#355e9e] underline cursor-pointer"
+            >
+              Volver a ingresar nuevo PIN
+            </button>
+          </div>
+        )}
+
         <div
           className="grid grid-cols-3 gap-2 max-w-[210px] mx-auto"
           id="quick-switch-pad"
@@ -123,6 +244,7 @@ export default function QuickSwitchModal({
           {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((num) => (
             <button
               key={num}
+              disabled={saving}
               onClick={() => {
                 setError("");
                 if (pin.length < 4) setPin((prev) => prev + num);
@@ -133,6 +255,7 @@ export default function QuickSwitchModal({
             </button>
           ))}
           <button
+            disabled={saving}
             onClick={() => {
               setError("");
               setPin("");
@@ -142,6 +265,7 @@ export default function QuickSwitchModal({
             BORRAR
           </button>
           <button
+            disabled={saving}
             onClick={() => {
               setError("");
               if (pin.length < 4) setPin((prev) => prev + "0");
@@ -151,6 +275,7 @@ export default function QuickSwitchModal({
             0
           </button>
           <button
+            disabled={saving}
             onClick={() => setPin((prev) => prev.slice(0, -1))}
             className="bg-blue-50 hover:bg-blue-100 border border-blue-100 rounded-xl cursor-pointer flex items-center justify-center"
           >
@@ -161,15 +286,17 @@ export default function QuickSwitchModal({
         <div className="flex gap-2 pt-2">
           <button
             onClick={onClose}
+            disabled={saving}
             className="flex-1 border border-neutral-300 text-slate-700 font-sans font-bold text-xs py-2 px-3 rounded-xl cursor-pointer transition-colors hover:bg-slate-50"
           >
             Cancelar
           </button>
           <button
             onClick={handleSubmit}
-            className="flex-1 bg-[#1b365d] hover:bg-[#132a4e] text-white font-sans font-bold text-xs py-2 px-3 rounded-xl shadow-md cursor-pointer transition-colors"
+            disabled={saving}
+            className="flex-1 bg-[#1b365d] hover:bg-[#132a4e] disabled:opacity-60 text-white font-sans font-bold text-xs py-2 px-3 rounded-xl shadow-md cursor-pointer transition-colors"
           >
-            Verificar PIN
+            {saving ? "Guardando..." : forcedChange ? "Continuar" : "Verificar PIN"}
           </button>
         </div>
 

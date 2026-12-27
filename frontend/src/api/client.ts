@@ -14,15 +14,33 @@ import type {
   PrintNextShiftParams,
   PrintStation,
   CreateUserParams,
+  UpdateUserParams,
   ScheduledPriceCreateParams,
   PendingTransactionProcessParams,
   ShiftClosureRecord,
   BillingConfig,
+  CrCantonItem,
+  CrDistrictItem,
+  CrLocationsTree,
+  CrProvinceItem,
   FuelFiscalMappingItem,
   CustomerLookupResult,
   FiscalDocumentRecord,
   EmitFiscalPayload,
+  PosPaymentMethodConfig,
+  PosPaymentMethodsCatalogs,
+  MonthlyAnalyticsData,
+  FleetCardRecord,
+  FleetCardStats,
+  FleetCardMovement,
+  FleetCardChargePayload,
+  TankInventorySummaryResponse,
+  TankDiagnosticsRawResponse,
+  TankInventoryMovementItem,
+  CreateTankMovementPayload,
 } from "./types";
+
+export const PAYMENT_METHODS_UPDATED_EVENT = "gasnova:payment-methods-updated";
 import { getPrintStationId } from "../printStation";
 import { getAuthToken, clearAuthSession, notifyUnauthorized } from "../auth";
 
@@ -50,6 +68,10 @@ export async function apiFetch<T>(
   try {
     const url = `${API_BASE_URL}${path.startsWith("/") ? "" : "/"}${path}`;
     const token = getAuthToken();
+    const customHeaders = (options?.headers || {}) as Record<string, string>;
+    const hasCustomAuth = Object.keys(customHeaders).some(
+      (k) => k.toLowerCase() === "authorization",
+    );
     const res = await fetch(url, {
       ...options,
       headers: {
@@ -60,9 +82,9 @@ export async function apiFetch<T>(
     });
 
     if (!res.ok) {
-      // 401 en cualquier endpoint (excepto el propio login, donde significa
-      // "PIN incorrecto") = sesión expirada/inválida → volver al login.
-      if (res.status === 401 && !path.includes("users/login")) {
+      // 401 en cualquier endpoint (excepto el propio login o peticiones con
+      // token temporal explícito) = sesión expirada/inválida → volver al login.
+      if (res.status === 401 && !path.includes("users/login") && !hasCustomAuth) {
         clearAuthSession();
         notifyUnauthorized();
       }
@@ -346,6 +368,47 @@ export const api = {
     return apiFetch("users", {
       method: "POST",
       body: JSON.stringify(user),
+    });
+  },
+
+  async updateUser(
+    userId: string,
+    payload: UpdateUserParams,
+  ): Promise<BackendApiResponse<UserProfile>> {
+    return apiFetch(`users/${userId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async adminChangeUserPin(
+    userId: string,
+    newPin: string,
+    mustChangePin: boolean,
+  ): Promise<BackendApiResponse<UserProfile>> {
+    return apiFetch(`users/${userId}/change-pin`, {
+      method: "POST",
+      body: JSON.stringify({
+        new_pin: newPin,
+        must_change_pin: mustChangePin,
+      }),
+    });
+  },
+
+  async changeOwnPin(
+    currentPin: string,
+    newPin: string,
+    tokenOverride?: string,
+  ): Promise<BackendApiResponse<UserProfile & { token?: string }>> {
+    return apiFetch("users/me/change-pin", {
+      method: "POST",
+      headers: tokenOverride
+        ? { Authorization: `Bearer ${tokenOverride}` }
+        : undefined,
+      body: JSON.stringify({
+        current_pin: currentPin,
+        new_pin: newPin,
+      }),
     });
   },
 
@@ -862,6 +925,27 @@ export const api = {
     return apiFetch<BillingConfig>("billing/config");
   },
 
+  async getFiscalPaymentMethods(): Promise<
+    BackendApiResponse<PosPaymentMethodConfig[]> & { catalogs?: PosPaymentMethodsCatalogs }
+  > {
+    return apiFetch<PosPaymentMethodConfig[]>("billing/payment-methods") as Promise<
+      BackendApiResponse<PosPaymentMethodConfig[]> & { catalogs?: PosPaymentMethodsCatalogs }
+    >;
+  },
+
+  async updateFiscalPaymentMethods(
+    methods: PosPaymentMethodConfig[],
+  ): Promise<BackendApiResponse<PosPaymentMethodConfig[]> & { catalogs?: PosPaymentMethodsCatalogs }> {
+    const res = (await apiFetch<PosPaymentMethodConfig[]>("billing/payment-methods", {
+      method: "PUT",
+      body: JSON.stringify({ methods }),
+    })) as BackendApiResponse<PosPaymentMethodConfig[]> & { catalogs?: PosPaymentMethodsCatalogs };
+    if (res.ok && res.data && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(PAYMENT_METHODS_UPDATED_EVENT, { detail: res.data }));
+    }
+    return res;
+  },
+
   async updateBillingConfig(payload: {
     enabled?: boolean;
     base_url?: string;
@@ -885,6 +969,38 @@ export const api = {
     return apiFetch<BillingConfig>(`billing/sync-profile?overwrite_mappings=${overwriteMappings}`, {
       method: "POST",
     });
+  },
+
+  async getCrLocationsTree(): Promise<BackendApiResponse<CrLocationsTree>> {
+    return apiFetch<CrLocationsTree>("billing/cr-locations/tree");
+  },
+
+  async getCrProvinces(): Promise<BackendApiResponse<CrProvinceItem[]>> {
+    return apiFetch<CrProvinceItem[]>("billing/cr-locations/provinces");
+  },
+
+  async getCrCantons(params?: {
+    province_id?: number;
+    province_code?: string;
+  }): Promise<BackendApiResponse<CrCantonItem[]>> {
+    const qs = new URLSearchParams();
+    if (params?.province_id !== undefined) qs.set("province_id", String(params.province_id));
+    if (params?.province_code) qs.set("province_code", params.province_code);
+    const q = qs.toString();
+    return apiFetch<CrCantonItem[]>(`billing/cr-locations/cantons${q ? `?${q}` : ""}`);
+  },
+
+  async getCrDistricts(params?: {
+    canton_id?: number;
+    province_code?: string;
+    canton_code?: string;
+  }): Promise<BackendApiResponse<CrDistrictItem[]>> {
+    const qs = new URLSearchParams();
+    if (params?.canton_id !== undefined) qs.set("canton_id", String(params.canton_id));
+    if (params?.province_code) qs.set("province_code", params.province_code);
+    if (params?.canton_code) qs.set("canton_code", params.canton_code);
+    const q = qs.toString();
+    return apiFetch<CrDistrictItem[]>(`billing/cr-locations/districts${q ? `?${q}` : ""}`);
   },
 
   async lookupBillingCustomer(identification: string): Promise<BackendApiResponse<CustomerLookupResult>> {
@@ -1004,6 +1120,177 @@ export const api = {
   async updatePrintConfig(payload: Record<string, unknown>): Promise<BackendApiResponse<Record<string, unknown>>> {
     return apiFetch<Record<string, unknown>>("print/config", {
       method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getMonthlyAnalytics(month?: string): Promise<BackendApiResponse<MonthlyAnalyticsData>> {
+    const q = month ? `?month=${encodeURIComponent(month)}` : "";
+    return apiFetch<MonthlyAnalyticsData>(`reports/monthly-analytics${q}`);
+  },
+
+  async listFleetCards(params?: {
+    card_type?: string;
+    status?: string;
+    search?: string;
+  }): Promise<BackendApiResponse<FleetCardRecord[]> & { stats?: FleetCardStats }> {
+    const qs = new URLSearchParams();
+    if (params?.card_type) qs.set("card_type", params.card_type);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.search) qs.set("search", params.search);
+    const q = qs.toString();
+    return apiFetch<FleetCardRecord[]>(`fleet/cards${q ? `?${q}` : ""}`) as Promise<
+      BackendApiResponse<FleetCardRecord[]> & { stats?: FleetCardStats }
+    >;
+  },
+
+  async lookupFleetCards(
+    query: string,
+  ): Promise<{ ok: boolean; exact?: FleetCardRecord | null; matches?: FleetCardRecord[]; error?: string }> {
+    return apiFetch(`fleet/cards/lookup?q=${encodeURIComponent(query.trim())}`) as Promise<{
+      ok: boolean;
+      exact?: FleetCardRecord | null;
+      matches?: FleetCardRecord[];
+      error?: string;
+    }>;
+  },
+
+  async createFleetCard(payload: {
+    card_code?: string;
+    rfid_tag?: string;
+    card_type: "prepaid" | "postpaid" | "loyalty";
+    holder_name: string;
+    company_name?: string;
+    identification?: string;
+    email?: string;
+    phone?: string;
+    vehicle_plate?: string;
+    allowed_fuels?: string[];
+    require_odometer?: boolean;
+    initial_balance?: number;
+    credit_limit?: number;
+    daily_limit?: number;
+    points_balance?: number;
+    points_rate?: number;
+    discount_pct?: number;
+    status?: string;
+    notes?: string;
+  }): Promise<BackendApiResponse<FleetCardRecord>> {
+    return apiFetch<FleetCardRecord>("fleet/cards", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateFleetCard(
+    cardId: number,
+    payload: Partial<{
+      card_code: string;
+      rfid_tag: string;
+      holder_name: string;
+      company_name: string;
+      identification: string;
+      email: string;
+      phone: string;
+      vehicle_plate: string;
+      allowed_fuels: string[];
+      require_odometer: boolean;
+      credit_limit: number;
+      daily_limit: number;
+      points_rate: number;
+      discount_pct: number;
+      status: string;
+      notes: string;
+    }>,
+  ): Promise<BackendApiResponse<FleetCardRecord>> {
+    return apiFetch<FleetCardRecord>(`fleet/cards/${cardId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteFleetCard(cardId: number): Promise<BackendApiResponse<FleetCardRecord> & { action?: string; message?: string }> {
+    return apiFetch<FleetCardRecord>(`fleet/cards/${cardId}`, {
+      method: "DELETE",
+    }) as Promise<BackendApiResponse<FleetCardRecord> & { action?: string; message?: string }>;
+  },
+
+  async topupFleetCard(
+    cardId: number,
+    payload: { amount: number; reference?: string; notes?: string; operator_name?: string; shift_id?: string },
+  ): Promise<BackendApiResponse<{ card: FleetCardRecord; movement: FleetCardMovement }>> {
+    return apiFetch(`fleet/cards/${cardId}/topup`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async redeemFleetPoints(
+    cardId: number,
+    payload: { points: number; reference?: string; notes?: string; operator_name?: string; shift_id?: string },
+  ): Promise<BackendApiResponse<{ card: FleetCardRecord; movement: FleetCardMovement }>> {
+    return apiFetch(`fleet/cards/${cardId}/redeem-points`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async chargeFleetCard(
+    cardId: number,
+    payload: FleetCardChargePayload,
+  ): Promise<BackendApiResponse<{ card: FleetCardRecord; movement: FleetCardMovement; points_earned: number }>> {
+    return apiFetch(`fleet/cards/${cardId}/charge`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listFleetMovements(params?: {
+    card_id?: number;
+    tx_type?: string;
+    limit?: number;
+  }): Promise<BackendApiResponse<FleetCardMovement[]>> {
+    const qs = new URLSearchParams();
+    if (params?.card_id !== undefined) qs.set("card_id", String(params.card_id));
+    if (params?.tx_type) qs.set("tx_type", params.tx_type);
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return apiFetch<FleetCardMovement[]>(`fleet/movements${q ? `?${q}` : ""}`);
+  },
+
+  async getTankInventorySummary(
+    refresh = false,
+  ): Promise<BackendApiResponse<TankInventorySummaryResponse>> {
+    return apiFetch<TankInventorySummaryResponse>(
+      `tanks/inventory-summary${refresh ? "?refresh=true" : ""}`,
+    );
+  },
+
+  async getTankDiagnostics(probeId?: number): Promise<BackendApiResponse<TankDiagnosticsRawResponse>> {
+    return apiFetch<TankDiagnosticsRawResponse>(`tanks/diagnostics${probeId ? `?probe_id=${probeId}` : ''}`);
+  },
+
+  async listTankMovements(params?: {
+    tank_id?: number;
+    movement_type?: string;
+    source?: string;
+    limit?: number;
+  }): Promise<BackendApiResponse<TankInventoryMovementItem[]>> {
+    const qs = new URLSearchParams();
+    if (params?.tank_id !== undefined) qs.set("tank_id", String(params.tank_id));
+    if (params?.movement_type && params.movement_type !== "all") qs.set("movement_type", params.movement_type);
+    if (params?.source && params.source !== "all") qs.set("source", params.source);
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return apiFetch<TankInventoryMovementItem[]>(`tanks/movements${q ? `?${q}` : ""}`);
+  },
+
+  async createTankMovement(
+    tankId: number,
+    payload: CreateTankMovementPayload,
+  ): Promise<BackendApiResponse<{ movement: TankInventoryMovementItem; new_volume: number }>> {
+    return apiFetch(`tanks/${tankId}/movements`, {
+      method: "POST",
       body: JSON.stringify(payload),
     });
   },

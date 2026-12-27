@@ -1,4 +1,5 @@
 import logging
+import os
 from functools import lru_cache
 
 from fastapi import Depends, Request
@@ -51,7 +52,11 @@ def build_pts2_client(db: Session | None = None) -> PTS2Client:
         if own_db:
             local_db.close()
 
-    return PTS2Client.from_settings(client_settings)
+    client = PTS2Client.from_settings(client_settings)
+    if os.getenv("GASNOVA_TESTING") != "1":
+        from .pts_ws_bridge import HybridPTS2Transport, pts_ws_bridge
+        client.transport = HybridPTS2Transport(client.transport, pts_ws_bridge)
+    return client
 
 
 def get_pts2_client(request: Request) -> PTS2Client:

@@ -199,11 +199,25 @@ class LiveStateStore:
             if from_push:
                 self._last_pump_push_at = now
 
-    def update_tank(self, tank_id: int, data: dict[str, Any], *, from_push: bool = False) -> None:
+    def update_tank(
+        self,
+        tank_id: int,
+        data: dict[str, Any],
+        *,
+        from_push: bool = False,
+        merge: bool = False,
+    ) -> None:
         """Registra la última medición vista para un tanque/sonda."""
         now = time.monotonic()
         with self._lock:
-            self._tanks[tank_id] = _TankSnapshot(data=dict(data), updated_at=now)
+            existing = self._tanks.get(tank_id)
+            if merge and existing is not None:
+                merged = dict(existing.data)
+                merged.update(data)
+                payload = merged
+            else:
+                payload = dict(data)
+            self._tanks[tank_id] = _TankSnapshot(data=payload, updated_at=now)
             if from_push:
                 self._last_tank_push_at = now
             else:

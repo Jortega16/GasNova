@@ -13,6 +13,7 @@ from pts2_sdk.exceptions import PTS2Error
 from ..dependencies import get_pts2_client
 from ..live_broadcast import live_broadcaster
 from ..live_state import live_state
+from ..pts_ws_bridge import pts_ws_bridge
 
 router = APIRouter(tags=["websocket"])
 
@@ -177,6 +178,22 @@ def _consume_auth_shift(app: Any, pump_id: int) -> str | None:
     return auth_shifts.pop(pump_id, None)
 
 
+def _trigger_immediate_closure(app: Any) -> None:
+    """Dispara retry_closures en segundo plano para liberar la bomba de inmediato."""
+    def _run() -> None:
+        try:
+            client = getattr(app.state, "pts2_client", None) if app is not None else None
+            if client is None:
+                return
+            from ..ingestion import retry_closures
+            with SessionLocal() as closure_db:
+                retry_closures(closure_db, client)
+        except Exception as exc:
+            logger.debug("Cierre inmediato tras UploadPumpTransaction falló: %s", exc)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 async def handle_packet(packet: dict[str, Any], app: Any, db: Session) -> dict | None:
     """Procesa un paquete jsonPTS entrante y devuelve la respuesta a mandarle
     al PTS-2 (o None si no aplica ninguna). Independiente del transporte: lo
@@ -236,6 +253,18 @@ async def handle_packet(packet: dict[str, Any], app: Any, db: Session) -> dict |
             shifts.pop(pump, None)
         if packet_type == "UploadTankMeasurement":
             live_state.update_tank(data.get("Tank", 1), data, from_push=True)
+        if packet_type == "UploadPumpTransaction" and event.status == "Persisted" and pump is not None:
+            live_state.update_pump(
+                int(pump),
+                status_type="PumpIdleStatus",
+                nozzle=0,
+                last_volume=data.get("Volume"),
+                last_amount=data.get("Amount"),
+                last_transaction=data.get("Transaction"),
+                from_push=True,
+            )
+            if event.close_state == "Pending":
+                _trigger_immediate_closure(app)
         _publish_live_snapshot(db)
         await live_broadcaster.notify_changed(packet_type if event.status == "Persisted" else "EventReview", pump)
         return confirmation(packet_id, packet_type)
@@ -327,11 +356,17 @@ async def handle_packet(packet: dict[str, Any], app: Any, db: Session) -> dict |
 
             idle = pumps.get("IdleStatus") or {}
             for i, pid in enumerate(idle.get("Ids") or []):
-                nozzle_up = _at(idle.get("NozzlesUp"), i) or 0
+                raw_nozzle_up = _at(idle.get("NozzlesUp"), i)
+                try:
+                    nozzle_up = int(raw_nozzle_up) if raw_nozzle_up is not None else 0
+                except (TypeError, ValueError):
+                    nozzle_up = 0
+                # NozzlesUp=0 significa manguera colgada: nunca usar LastNozzles como fallback,
+                # o la tarjeta parpadeará en amarillo (Ready) cada segundo.
                 live_state.update_pump(
                     pid,
                     status_type="PumpIdleStatus",
-                    nozzle=nozzle_up or _at(idle.get("LastNozzles"), i),
+                    nozzle=nozzle_up,
                     volume=_at(idle.get("LastVolumes"), i),
                     amount=_at(idle.get("LastAmounts"), i),
                     transaction=_at(idle.get("LastTransactions"), i),
@@ -348,8 +383,46 @@ async def handle_packet(packet: dict[str, Any], app: Any, db: Session) -> dict |
                 live_state.update_pump(pid, status_type="PumpOfflineStatus", from_push=True)
                 last_pump_id = pid
 
+        # Actualizar estado de sondas/telemedidores reportado por el PTS-2 en UploadStatus
+        probes = data.get("Probes") or {}
+        if isinstance(probes, dict):
+            probes_online = probes.get("OnlineStatus") or {}
+            for i, raw_pid in enumerate(probes_online.get("Ids") or []):
+                try:
+                    pid = int(raw_pid)
+                except (TypeError, ValueError):
+                    continue
+                patch: dict[str, Any] = {"Probe": pid, "Status": "OK"}
+                for src_key, dst_key in (
+                    ("ProductHeights", "ProductHeight"),
+                    ("WaterHeights", "WaterHeight"),
+                    ("Temperatures", "Temperature"),
+                    ("ProductVolumes", "ProductVolume"),
+                    ("ProductUllages", "ProductUllage"),
+                    ("ProductTCVolumes", "ProductTCVolume"),
+                    ("ProductDensities", "ProductDensity"),
+                    ("ProductMasses", "ProductMass"),
+                    ("WaterVolumes", "WaterVolume"),
+                    ("FuelGradeIds", "FuelGradeId"),
+                    ("FuelGradeNames", "FuelGradeName"),
+                ):
+                    arr = probes_online.get(src_key)
+                    if isinstance(arr, list) and i < len(arr) and arr[i] is not None:
+                        patch[dst_key] = arr[i]
+                live_state.update_tank(pid, patch, from_push=True, merge=True)
+
+            probes_offline = probes.get("OfflineStatus") or {}
+            for raw_pid in probes_offline.get("Ids") or []:
+                try:
+                    pid = int(raw_pid)
+                except (TypeError, ValueError):
+                    continue
+                live_state.update_tank(pid, {"Probe": pid, "Status": "Offline"}, from_push=True, merge=True)
+
         _publish_live_snapshot(db)
-        await live_broadcaster.notify_changed("UploadStatus", last_pump_id)
+        # Si alguna bomba entró en EndOfTransactionStatus, difundir sin throttle
+        push_reason = "EndOfTransaction" if (data.get("Pumps") or {}).get("EndOfTransactionStatus", {}).get("Ids") else "UploadStatus"
+        await live_broadcaster.notify_changed(push_reason, last_pump_id)
         return confirmation(packet_id, packet_type)
 
     if packet_type in {
@@ -403,11 +476,17 @@ async def pts_websocket(websocket: WebSocket):
     if "chat" in [p.strip() for p in protocols]:
         subprotocol = "chat"
     await websocket.accept(subprotocol=subprotocol)
+    pts_ws_bridge.register(
+        websocket,
+        asyncio.get_running_loop(),
+        pts_id=pts_id,
+        firmware=firmware,
+    )
 
     try:
         while True:
             raw = await websocket.receive_text()
-            logger.info("Mensaje crudo recibido: %s", raw)
+            logger.debug("Mensaje crudo recibido: %s", raw)
 
             try:
                 message = json.loads(raw)
@@ -422,6 +501,10 @@ async def pts_websocket(websocket: WebSocket):
             # si PostgreSQL se reinicia (pool_pre_ping solo valida al prestar
             # la conexión, no las ya prestadas).
             for packet in packets:
+                # Si es respuesta a un comando enviado bidireccionalmente desde FastAPI,
+                # resolver su Future y no tratarlo como evento entrante Upload*.
+                if pts_ws_bridge.try_resolve_packet(packet):
+                    continue
                 db = SessionLocal()
                 try:
                     packet = dict(packet, _controller_id=message.get("PtsId") or pts_id or "configured-controller")
@@ -433,3 +516,5 @@ async def pts_websocket(websocket: WebSocket):
 
     except WebSocketDisconnect:
         logger.warning("PTS-2 desconectado")
+    finally:
+        pts_ws_bridge.unregister(websocket)

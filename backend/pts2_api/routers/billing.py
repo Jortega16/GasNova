@@ -10,27 +10,42 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import or_
+from sqlalchemy import Text, cast, or_
 from sqlalchemy.orm import Session
 
+from ..cr_locations import (
+    get_cr_locations_tree,
+    list_cr_cantons,
+    list_cr_districts,
+    list_cr_provinces,
+    parse_cr_address,
+)
 from ..database import get_db
 from ..models import FiscalDocument, FuelFiscalMapping, PendingTransaction, PumpTransaction
 from ..transaction_store import complete_pending_transaction, serialize_completed_transaction
 from ..orba_client import (
     DEFAULT_ORBA_PROD_URL,
     DEFAULT_ORBA_SANDBOX_URL,
+    HACIENDA_CR_PAYMENT_METHODS,
     LEGACY_INVALID_CR_CABYS,
     OrbaClient,
     OrbaError,
     OrbaRetryableError,
     OrbaValidationError,
+    SUNAT_PE_PAYMENT_METHODS,
+    VALID_CR_PAYMENT_CODES,
+    VALID_PE_PAYMENT_CODES,
     build_orba_payload,
     build_orba_v2_payload,
+    format_observations,
     get_fuel_mapping_dict,
     get_orba_settings,
+    get_pos_payment_methods,
     ORBA_AVAILABLE_COUNTRIES,
     is_v2_api_key,
     mask_api_key,
+    sanitize_extra_fields,
+    save_pos_payment_methods,
     seed_fuel_fiscal_mappings,
     serialize_fuel_mapping,
     upsert_system_setting,
@@ -104,6 +119,7 @@ class BillingLineInput(BaseModel):
     volume: float = Field(gt=0)
     unit_price: Optional[float] = None
     amount: float = Field(gt=0)
+    dispensed_at: Optional[str] = None
 
 
 class BillingReceiverInput(BaseModel):
@@ -113,7 +129,16 @@ class BillingReceiverInput(BaseModel):
     email: Optional[str] = ""
     phone: Optional[str] = ""
     address: Optional[str] = ""
+    province: Optional[str] = ""
+    canton: Optional[str] = ""
+    district: Optional[str] = ""
+    otras_senas: Optional[str] = ""
     activity_code: Optional[str] = ""
+
+
+class BillingExtraFieldInput(BaseModel):
+    label: str = Field(min_length=1, max_length=60)
+    value: str = Field(min_length=1, max_length=200)
 
 
 class BillingEmitRequest(BaseModel):
@@ -127,6 +152,8 @@ class BillingEmitRequest(BaseModel):
     condition_of_sale: str = "01"
     credit_days: int = 0
     vehicle_plate: Optional[str] = ""
+    notes: Optional[str] = Field(default="", max_length=500)
+    extra_fields: Optional[list[BillingExtraFieldInput]] = None
     shift_id: Optional[str] = None
     cashier_name: Optional[str] = None
     print_receipt: bool = True
@@ -158,6 +185,22 @@ class BillingConvertToInvoiceRequest(BaseModel):
 
 class BillingReprintRequest(BaseModel):
     print_station_id: Optional[str] = None
+
+
+class PosPaymentMethodItem(BaseModel):
+    id: Optional[str] = None
+    name: str = Field(min_length=1, max_length=60)
+    short_label: Optional[str] = Field(default=None, max_length=20)
+    hacienda_code: str = Field(min_length=2, max_length=2)
+    sunat_code: str = Field(min_length=3, max_length=3)
+    category: str = Field(default="other")
+    enabled: bool = True
+    is_default: bool = False
+    sort_order: int = 0
+
+
+class PosPaymentMethodsUpdate(BaseModel):
+    methods: list[PosPaymentMethodItem] = Field(min_length=1)
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -270,6 +313,32 @@ def _validate_local_fiscal_rules(country_code: str, document_type: str, total: f
                 )
 
 
+def _extract_document_reference(doc: FiscalDocument) -> dict[str, str] | None:
+    """Extrae referencia del comprobante afectado (NC/ND) desde request_payload."""
+    if doc.document_type not in ("07", "08"):
+        return None
+    payload = doc.request_payload if isinstance(doc.request_payload, dict) else {}
+    refs = payload.get("references")
+    if isinstance(refs, list) and refs and isinstance(refs[0], dict):
+        r0 = refs[0]
+        info = {
+            "document_type": str(r0.get("document_type") or "").strip(),
+            "number": str(r0.get("number") or "").strip(),
+            "code": str(r0.get("code") or "").strip(),
+            "reason": str(r0.get("reason") or "").strip(),
+        }
+        return info if (info["number"] or info["reason"]) else None
+
+    ref_obj = payload.get("referencia") if isinstance(payload.get("referencia"), dict) else {}
+    info = {
+        "document_type": str(payload.get("tipDocAfectado") or ref_obj.get("tipoDoc") or ref_obj.get("tipDocAfectado") or "").strip(),
+        "number": str(payload.get("numDocAfectado") or ref_obj.get("numero") or ref_obj.get("numDocAfectado") or "").strip(),
+        "code": str(payload.get("codMotivo") or ref_obj.get("codMotivo") or "").strip(),
+        "reason": str(payload.get("desMotivo") or ref_obj.get("desMotivo") or "").strip(),
+    }
+    return info if (info["number"] or info["reason"]) else None
+
+
 def serialize_fiscal_document(doc: FiscalDocument) -> dict[str, Any]:
     return {
         "id": doc.id,
@@ -297,10 +366,19 @@ def serialize_fiscal_document(doc: FiscalDocument) -> dict[str, Any]:
         "payment_method": doc.payment_method,
         "payment_label": doc.payment_label,
         "vehicle_plate": doc.vehicle_plate,
+        "dispensed_at": doc.dispensed_at or "",
+        "notes": doc.notes or "",
+        "extra_fields": doc.extra_fields_json or [],
+        "observations": format_observations(
+            doc.notes or "",
+            doc.extra_fields_json or [],
+            dispensed_at=doc.dispensed_at or "",
+        ),
         "cashier_name": doc.cashier_name,
         "pump_label": doc.pump_label,
         "receiver": doc.receiver_json or {},
         "emitter": doc.emitter_json or {},
+        "reference": _extract_document_reference(doc),
         "lines": doc.lines_json or [],
         "totals": doc.totals_json or {},
         "ticket_html_b64": doc.ticket_html_b64,
@@ -391,7 +469,11 @@ def _apply_orba_response_to_doc(db: Session, doc: FiscalDocument, data: dict[str
         doc.cpe_pass = str(data.get("cpepass") or "")
         doc.ticket_html_b64 = data.get("html") or doc.ticket_html_b64
         if fiscal.get("emitter"):
-            doc.emitter_json = fiscal["emitter"]
+            prev_email = str((doc.emitter_json or {}).get("email") or "").strip()
+            new_emitter = dict(fiscal["emitter"])
+            if not new_emitter.get("email") and prev_email:
+                new_emitter["email"] = prev_email
+            doc.emitter_json = new_emitter
         if fiscal.get("totals"):
             doc.totals_json = {
                 **fiscal["totals"],
@@ -553,6 +635,70 @@ def upsert_billing_integration(body: BillingIntegrationInput, db: Session = Depe
         "has_secret_ref": bool(row.secret_ref), "secret_ref": row.secret_ref}}
 
 
+@router.get("/payment-methods", response_model=dict)
+def list_pos_payment_methods(db: Session = Depends(get_db)) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "data": get_pos_payment_methods(db),
+        "catalogs": {
+            "CR": HACIENDA_CR_PAYMENT_METHODS,
+            "PE": SUNAT_PE_PAYMENT_METHODS,
+        },
+    }
+
+
+@router.put("/payment-methods", response_model=dict)
+def update_pos_payment_methods(body: PosPaymentMethodsUpdate, db: Session = Depends(get_db)) -> dict[str, Any]:
+    valid_categories = {"cash", "card", "transfer", "other"}
+    raw_items: list[dict[str, Any]] = []
+    for idx, item in enumerate(body.methods):
+        h_code = item.hacienda_code.strip()
+        s_code = item.sunat_code.strip()
+        cat = item.category.strip().lower()
+        name = item.name.strip()
+        if not name:
+            raise HTTPException(status_code=422, detail=f"El método #{idx + 1} requiere un nombre.")
+        if h_code not in VALID_CR_PAYMENT_CODES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Código de Hacienda CR inválido ('{h_code}') en '{name}'.",
+            )
+        if s_code not in VALID_PE_PAYMENT_CODES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Código de SUNAT PE inválido ('{s_code}') en '{name}'.",
+            )
+        if cat not in valid_categories:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Categoría inválida ('{cat}') en '{name}'. Use cash, card, transfer u other.",
+            )
+        raw_items.append({
+            "id": (item.id or f"pm-{idx + 1}").strip(),
+            "name": name,
+            "short_label": (item.short_label or name[:14]).strip().upper(),
+            "hacienda_code": h_code,
+            "sunat_code": s_code,
+            "category": cat,
+            "enabled": bool(item.enabled),
+            "is_default": bool(item.is_default),
+            "sort_order": item.sort_order,
+        })
+
+    if not any(m["enabled"] for m in raw_items):
+        raise HTTPException(status_code=422, detail="Debe mantener al menos un método de pago activo.")
+
+    saved = save_pos_payment_methods(db, raw_items)
+    return {
+        "ok": True,
+        "data": saved,
+        "catalogs": {
+            "CR": HACIENDA_CR_PAYMENT_METHODS,
+            "PE": SUNAT_PE_PAYMENT_METHODS,
+        },
+    }
+
+
 @router.get("/config", response_model=dict)
 def get_billing_config(tenant_id: str = Query(default="default"), environment: str = Query(default="sandbox"), db: Session = Depends(get_db)) -> dict[str, Any]:
     cfg = get_orba_settings(db, tenant_id, environment)
@@ -666,6 +812,50 @@ def sync_orba_profile(overwrite_mappings: bool = Query(default=False), db: Sessi
     return config_resp
 
 
+@router.get("/cr-locations/tree", response_model=dict)
+def get_cr_locations_tree_endpoint(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Devuelve provincias, cantones y distritos de Costa Rica desde la BD local."""
+    return {"ok": True, "data": get_cr_locations_tree(db)}
+
+
+@router.get("/cr-locations/provinces", response_model=dict)
+def list_cr_provinces_endpoint(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Lista las 7 provincias de Costa Rica desde la BD local."""
+    return {"ok": True, "data": list_cr_provinces(db)}
+
+
+@router.get("/cr-locations/cantons", response_model=dict)
+def list_cr_cantons_endpoint(
+    province_id: Optional[int] = Query(default=None),
+    province_code: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Lista cantones de Costa Rica filtrados por provincia."""
+    return {
+        "ok": True,
+        "data": list_cr_cantons(db, province_id=province_id, province_code=province_code),
+    }
+
+
+@router.get("/cr-locations/districts", response_model=dict)
+def list_cr_districts_endpoint(
+    canton_id: Optional[int] = Query(default=None),
+    province_code: Optional[str] = Query(default=None),
+    canton_code: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Lista distritos de Costa Rica filtrados por cantón."""
+    return {
+        "ok": True,
+        "data": list_cr_districts(
+            db,
+            canton_id=canton_id,
+            province_code=province_code,
+            canton_code=canton_code,
+        ),
+    }
+
+
 @router.get("/customers/lookup", response_model=dict)
 def lookup_billing_customer(
     identification: str = Query(..., min_length=3),
@@ -680,6 +870,31 @@ def lookup_billing_customer(
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
     except OrbaRetryableError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+
+    if (
+        str(cfg.get("country_code") or "").upper() == "CR"
+        and isinstance(result, dict)
+        and result.get("found")
+    ):
+        parsed = parse_cr_address(
+            str(result.get("address") or ""),
+            db,
+            province=str(result.get("province") or ""),
+            canton=str(result.get("canton") or ""),
+            district=str(result.get("district") or ""),
+            otras_senas=str(result.get("otras_senas") or ""),
+        )
+        if parsed["province_code"]:
+            result = dict(result)
+            result["province"] = parsed["province_code"]
+            result["canton"] = parsed["canton_code"]
+            result["district"] = parsed["district_code"]
+            result["province_name"] = parsed["province_name"]
+            result["canton_name"] = parsed["canton_name"]
+            result["district_name"] = parsed["district_name"]
+            result["otras_senas"] = parsed["otras_senas"]
+            if parsed["formatted_address"]:
+                result["address"] = parsed["formatted_address"]
     return {"ok": True, "data": result}
 
 
@@ -778,6 +993,51 @@ def _complete_billed_pending_transactions(
     return closed
 
 
+def _resolve_dispensed_summary(db: Session, lines: list[BillingLineInput]) -> str:
+    """Obtiene la hora (o rango de horas) real del despacho para dejarla en observaciones."""
+    dt_values: list[datetime] = []
+    raw_fallback: list[str] = []
+    seen_trx: set[str] = set()
+
+    for line in lines:
+        trx_id = (line.trx_id or "").strip()
+        found_dt: datetime | None = None
+        if trx_id and trx_id not in seen_trx:
+            seen_trx.add(trx_id)
+            pending = db.query(PendingTransaction).filter(PendingTransaction.trx_id == trx_id).first()
+            if pending is not None and pending.completed_at is not None:
+                found_dt = pending.completed_at
+            else:
+                tx = db.query(PumpTransaction).filter(PumpTransaction.source_pending_trx_id == trx_id).first()
+                if tx is not None and tx.created_at is not None:
+                    found_dt = tx.created_at
+        if found_dt is not None:
+            dt_values.append(found_dt)
+        elif line.dispensed_at and line.dispensed_at.strip():
+            raw_txt = line.dispensed_at.strip()
+            try:
+                dt_values.append(datetime.fromisoformat(raw_txt.replace("Z", "+00:00").replace(" ", "T")))
+            except ValueError:
+                if raw_txt not in raw_fallback:
+                    raw_fallback.append(raw_txt)
+
+    if dt_values:
+        ordered = sorted(dt_values, key=lambda d: d.replace(tzinfo=None))
+        first = ordered[0]
+        last = ordered[-1]
+        if first.strftime("%Y-%m-%d %H:%M:%S") == last.strftime("%Y-%m-%d %H:%M:%S"):
+            return first.strftime("%Y-%m-%d %H:%M:%S")[:80]
+        if first.strftime("%Y-%m-%d") == last.strftime("%Y-%m-%d"):
+            return f"{first.strftime('%Y-%m-%d %H:%M')} a {last.strftime('%H:%M')}"[:80]
+        return f"{first.strftime('%Y-%m-%d %H:%M')} a {last.strftime('%Y-%m-%d %H:%M')}"[:80]
+
+    if raw_fallback:
+        if len(raw_fallback) == 1:
+            return raw_fallback[0][:80]
+        return f"{raw_fallback[0]} a {raw_fallback[-1]}"[:80]
+    return ""
+
+
 @router.post("/emit", response_model=dict)
 def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     cfg = get_orba_settings(db, req.tenant_id, req.environment)
@@ -811,13 +1071,20 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
             "closed_transactions": closed_txs,
             "print_result": print_res,
         }
+    if existing and existing.status == "pending_emit":
+        raise HTTPException(
+            status_code=409,
+            detail="Ya hay una emisión en curso para estas transacciones.",
+        )
 
     # No permitir una segunda factura para el mismo tiquete aunque el cliente
     # haya cambiado accidentalmente la idempotency key o reabierto el modal.
     requested_trx_ids = {str(l.trx_id) for l in req.lines if l.trx_id}
     if requested_trx_ids:
         for prior in db.query(FiscalDocument).filter(FiscalDocument.source_trx_ids.is_not(None)).all():
-            if prior.status in ("sent", "accepted", "accepted_with_observations", "contingency_retry", "voided"):
+            if existing is not None and prior.id == existing.id:
+                continue
+            if prior.status in ("pending_emit", "sent", "accepted", "accepted_with_observations", "contingency_retry", "voided"):
                 prior_ids = {str(value) for value in (prior.source_trx_ids or [])}
                 duplicate_ids = sorted(requested_trx_ids & prior_ids)
                 if duplicate_ids:
@@ -828,6 +1095,17 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
 
     mappings = get_fuel_mapping_dict(db, effective_country)
     lines_dicts = [l.model_dump() for l in req.lines]
+    clean_notes = (req.notes or "").strip()[:500]
+    cleaned_extras = sanitize_extra_fields([ef.model_dump() for ef in (req.extra_fields or [])])
+    dispensed_summary = _resolve_dispensed_summary(db, req.lines)
+    effective_plate = (req.vehicle_plate or "").strip().upper()
+    if not effective_plate:
+        for ef in cleaned_extras:
+            lbl = ef["label"].strip().lower().replace("í", "i")
+            if lbl in ("placa", "matricula", "placa / matricula", "placa/matricula"):
+                effective_plate = ef["value"].strip().upper()[:32]
+                break
+
     use_v2 = is_v2_api_key(cfg["api_key"])
     if use_v2:
         payload = build_orba_v2_payload(
@@ -841,7 +1119,10 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
             credit_days=req.credit_days,
             payment_method=req.payment_method,
             payment_label=req.payment_label or "",
-            vehicle_plate=req.vehicle_plate or "",
+            vehicle_plate=effective_plate,
+            dispensed_at=dispensed_summary,
+            notes=clean_notes,
+            extra_fields=cleaned_extras,
             idempotency_key=idem_key,
             emitter_profile=cfg.get("emitter_profile"),
         )
@@ -860,7 +1141,10 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
             credit_days=req.credit_days,
             payment_method=req.payment_method,
             payment_label=req.payment_label or "",
-            vehicle_plate=req.vehicle_plate or "",
+            vehicle_plate=effective_plate,
+            dispensed_at=dispensed_summary,
+            notes=clean_notes,
+            extra_fields=cleaned_extras,
             idempotency_key=idem_key,
         )
         doc_receiver_json = payload["cliente"]
@@ -883,7 +1167,10 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
             credit_days=req.credit_days,
             payment_method=req.payment_method,
             payment_label=req.payment_label or "",
-            vehicle_plate=(req.vehicle_plate or "").strip().upper(),
+            vehicle_plate=effective_plate,
+            dispensed_at=dispensed_summary or None,
+            notes=clean_notes or None,
+            extra_fields_json=cleaned_extras or None,
             cashier_name=req.cashier_name or "",
             pump_label=", ".join(pump_labels),
             receiver_json=doc_receiver_json,
@@ -898,7 +1185,10 @@ def emit_fiscal_document(req: BillingEmitRequest, db: Session = Depends(get_db))
     else:
         doc = existing
         doc.receiver_json = doc_receiver_json
-        doc.vehicle_plate = (req.vehicle_plate or "").strip().upper()
+        doc.vehicle_plate = effective_plate
+        doc.dispensed_at = dispensed_summary or None
+        doc.notes = clean_notes or None
+        doc.extra_fields_json = cleaned_extras or None
         doc.condition_of_sale = req.condition_of_sale
         doc.credit_days = req.credit_days
         doc.payment_method = req.payment_method
@@ -950,6 +1240,9 @@ def list_fiscal_documents(
                 FiscalDocument.vehicle_plate.ilike(like),
                 FiscalDocument.pump_label.ilike(like),
                 FiscalDocument.shift_id.ilike(like),
+                FiscalDocument.dispensed_at.ilike(like),
+                FiscalDocument.notes.ilike(like),
+                cast(FiscalDocument.extra_fields_json, Text).ilike(like),
             )
         )
     rows = q.order_by(FiscalDocument.created_at.desc(), FiscalDocument.id.desc()).limit(limit).all()
@@ -982,7 +1275,7 @@ def retry_fiscal_document(
         r = req.receiver.model_dump()
         if "receiver" in payload:
             prev_rec = payload.get("receiver") or {}
-            payload["receiver"] = {
+            next_rec = {
                 "identification_type": r.get("identification_type") or prev_rec.get("identification_type", ""),
                 "identification": r.get("identification") or prev_rec.get("identification", ""),
                 "name": r.get("name") or prev_rec.get("name", ""),
@@ -991,20 +1284,36 @@ def retry_fiscal_document(
                 "address": r.get("address") or prev_rec.get("address", ""),
                 "economic_activity_code": r.get("activity_code") or prev_rec.get("economic_activity_code", ""),
             }
+            for src_key in ("province", "canton", "district", "otras_senas"):
+                val = str(r.get(src_key) or prev_rec.get(src_key) or "").strip()
+                if val:
+                    next_rec[src_key] = val
+            payload["receiver"] = next_rec
             doc.receiver_json = payload["receiver"]
             if doc.status == "rejected":
                 doc.idempotency_key = f"{doc.idempotency_key[:110]}-r{doc.attempts + 1}"
                 payload["external_reference"] = doc.idempotency_key
         else:
-            payload["cliente"] = {
-                "tipoDoc": r.get("identification_type") or (payload.get("cliente") or {}).get("tipoDoc", ""),
-                "numDoc": r.get("identification") or (payload.get("cliente") or {}).get("numDoc", ""),
-                "rznSocial": r.get("name") or (payload.get("cliente") or {}).get("rznSocial", ""),
-                "email": r.get("email") if r.get("email") is not None else (payload.get("cliente") or {}).get("email", ""),
+            prev_cli = payload.get("cliente") or {}
+            next_cli = {
+                "tipoDoc": r.get("identification_type") or prev_cli.get("tipoDoc", ""),
+                "numDoc": r.get("identification") or prev_cli.get("numDoc", ""),
+                "rznSocial": r.get("name") or prev_cli.get("rznSocial", ""),
+                "email": r.get("email") if r.get("email") is not None else prev_cli.get("email", ""),
                 "telefono": r.get("phone") or "",
                 "direccion": r.get("address") or "",
                 "actividadEconomica": r.get("activity_code") or "",
             }
+            for src_key, dst_key in (
+                ("province", "provincia"),
+                ("canton", "canton"),
+                ("district", "distrito"),
+                ("otras_senas", "otrasSenas"),
+            ):
+                val = str(r.get(src_key) or prev_cli.get(dst_key) or "").strip()
+                if val:
+                    next_cli[dst_key] = val
+            payload["cliente"] = next_cli
             doc.receiver_json = payload["cliente"]
             # Al cambiar receptor tras un rechazo, generar nueva clave de idempotencia
             if doc.status == "rejected":
@@ -1113,6 +1422,9 @@ def emit_credit_note(
         payment_method=original.payment_method,
         payment_label=original.payment_label,
         vehicle_plate=original.vehicle_plate,
+        dispensed_at=original.dispensed_at,
+        notes=original.notes,
+        extra_fields_json=list(original.extra_fields_json or []) or None,
         cashier_name=original.cashier_name,
         pump_label=original.pump_label,
         receiver_json=original.receiver_json,
@@ -1242,6 +1554,9 @@ def convert_tiquete_to_invoice(
                 payment_method=original.payment_method,
                 payment_label=original.payment_label,
                 vehicle_plate=original.vehicle_plate,
+                dispensed_at=original.dispensed_at,
+                notes=original.notes,
+                extra_fields_json=list(original.extra_fields_json or []) or None,
                 cashier_name=original.cashier_name,
                 pump_label=original.pump_label,
                 receiver_json=original.receiver_json,
@@ -1312,14 +1627,24 @@ def convert_tiquete_to_invoice(
             "address": str(receiver_dict.get("address") or "").strip(),
             "economic_activity_code": str(receiver_dict.get("activity_code") or "").strip(),
         }
+        for src_key in ("province", "canton", "district", "otras_senas"):
+            val = str(receiver_dict.get(src_key) or "").strip()
+            if val:
+                fe_receiver[src_key] = val
         fe_payload.update({
             "document_type": "FE",
             "external_reference": fe_idem_key,
             "receiver": fe_receiver,
         })
         fd = dict(fe_payload.get("fiscal_data") or {})
-        if plate_clean:
-            fd["notes"] = f"Placa: {plate_clean}"
+        conv_obs = format_observations(
+            original.notes or "",
+            list(original.extra_fields_json or []),
+            vehicle_plate=plate_clean,
+            dispensed_at=original.dispensed_at or "",
+        )
+        if conv_obs:
+            fd["notes"] = conv_obs
         else:
             fd.pop("notes", None)
         fe_payload["fiscal_data"] = fd
@@ -1336,6 +1661,15 @@ def convert_tiquete_to_invoice(
             "direccion": str(receiver_dict.get("address") or "").strip(),
             "actividadEconomica": str(receiver_dict.get("activity_code") or "").strip(),
         }
+        for src_key, dst_key in (
+            ("province", "provincia"),
+            ("canton", "canton"),
+            ("district", "distrito"),
+            ("otras_senas", "otrasSenas"),
+        ):
+            val = str(receiver_dict.get(src_key) or "").strip()
+            if val:
+                fe_receiver[dst_key] = val
         fe_payload.update({
             "tipoDoc": "01",
             "externalReference": fe_idem_key,
@@ -1366,6 +1700,9 @@ def convert_tiquete_to_invoice(
             payment_method=original.payment_method,
             payment_label=original.payment_label,
             vehicle_plate=plate_clean,
+            dispensed_at=original.dispensed_at,
+            notes=original.notes,
+            extra_fields_json=list(original.extra_fields_json or []) or None,
             cashier_name=original.cashier_name,
             pump_label=original.pump_label,
             receiver_json=doc_receiver_json,

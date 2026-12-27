@@ -288,14 +288,42 @@ def _payment_method_label(code: str, fallback: str = "") -> str:
         "01": "Efectivo",
         "02": "Tarjeta",
         "03": "Cheque",
-        "04": "Transferencia / SINPE",
+        "04": "Transferencia / Deposito",
         "05": "Recaudado por terceros",
+        "06": "SINPE Movil",
+        "07": "Plataforma Digital",
         "99": "Otros",
     }.get(str(code or ""), str(code or "Efectivo"))
 
 
+def _decode_digest_hash(raw: str) -> str:
+    """Decodifica una capa base64 si FacturacionOrba devolvió el hash doblemente codificado."""
+    import base64
+    import re
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    try:
+        decoded = base64.b64decode(val).decode("utf-8").strip()
+        if decoded and len(decoded) >= 16 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", decoded):
+            return decoded
+    except Exception:
+        pass
+    return val
+
+
+def _ref_doc_label(code: str, is_pe: bool) -> str:
+    return {
+        "01": "Factura Electronica (FE)",
+        "03": "Boleta de Venta (BV)" if is_pe else "Tiquete Electronico (TE)",
+        "04": "Tiquete Electronico (TE)",
+        "07": "Nota de Credito (NC)",
+        "08": "Nota de Debito (ND)",
+    }.get(str(code or ""), str(code or "Comprobante"))
+
+
 def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _print_config) -> bytes:
-    """Construye el comprobante electrónico térmico ESC/POS completo (CR v4.4 / PE SUNAT / Contingencia)."""
+    """Construye el comprobante electronico termico ESC/POS unificado (TE/BV, FE, NC/ND — CR/PE)."""
     W = int(cfg.get("paper_width_chars") or 42)
     is_58mm = W <= 34
     qr_enabled = bool(cfg.get("qr_enabled", True))
@@ -307,11 +335,13 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
     env = str(doc.get("environment") or "STAG").upper()
     status = str(doc.get("status") or "").lower()
     is_contingency = status == "contingency_retry"
+    is_rejected = status == "rejected"
     currency = str(doc.get("currency") or ("PEN" if is_pe else "CRC")).upper()
     cur = _currency_display_symbol(currency, str(cfg.get("currency_symbol") or "$"))
 
     emitter = doc.get("emitter") or {}
     receiver = doc.get("receiver") or {}
+    reference = doc.get("reference") or None
     totals = doc.get("totals") or {}
     lines = doc.get("lines") or []
     doc_type = str(doc.get("document_type") or "03")
@@ -323,6 +353,12 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
             "07": "NOTA DE CREDITO ELECTRONICA",
             "08": "NOTA DE DEBITO ELECTRONICA",
         }
+        pe_legends = {
+            "01": "Representacion impresa de la factura electronica.",
+            "03": "Representacion impresa de la boleta de venta electronica.",
+            "07": "Representacion impresa de la nota de credito electronica.",
+            "08": "Representacion impresa de la nota de debito electronica.",
+        }
         id_label = "R.U.C."
     else:
         titles = {
@@ -331,6 +367,7 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
             "07": "NOTA DE CREDITO ELECTRONICA",
             "08": "NOTA DE DEBITO ELECTRONICA",
         }
+        pe_legends = {}
         id_label = "Cedula"
 
     title = str(totals.get("document_title") or titles.get(doc_type, "COMPROBANTE ELECTRONICO"))
@@ -348,10 +385,13 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
         buf += BOLD_ON + _enc("*** COMPROBANTE DE PRUEBA ***") + LF + BOLD_OFF
     if is_contingency:
         buf += BOLD_ON + _enc("*** PENDIENTE EMISION FISCAL ***") + LF + BOLD_OFF
+    if is_rejected:
+        buf += BOLD_ON + _enc("*** RECHAZADO POR ENTIDAD FISCAL ***") + LF + BOLD_OFF
 
     # ── Emisor ───────────────────────────────────────────────────────────────
     emitter_name = emitter.get("name") or cfg.get("station_name") or "GASNOVA"
     emitter_id = emitter.get("identification") or cfg.get("station_ruc") or ""
+    emitter_id_lbl = str(emitter.get("identification_label") or id_label)
     buf += BOLD_ON
     for wl in _wrap_lines(emitter_name.upper(), W):
         buf += _enc(wl) + LF
@@ -360,18 +400,27 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
         for wl in _wrap_lines(emitter["trade_name"], W):
             buf += _enc(wl) + LF
     if emitter_id:
-        buf += _enc(f"{id_label}: {_safe(emitter_id)}") + LF
+        buf += _enc(f"{_safe(emitter_id_lbl)}: {_safe(emitter_id)}") + LF
     if not is_pe and emitter.get("activity_code"):
         buf += _enc(f"Act. Econ.: {_safe(emitter['activity_code'])}") + LF
     if emitter.get("branch_code") or emitter.get("terminal_code"):
-        bt = f"Suc: {emitter.get('branch_code') or '-'}  TPV: {emitter.get('terminal_code') or '-'}"
-        buf += _enc(bt) + LF
+        b_name = f" ({emitter['branch_name']})" if emitter.get("branch_name") else ""
+        bt = f"Suc: {emitter.get('branch_code') or '-'}{b_name}  TPV: {emitter.get('terminal_code') or '-'}"
+        for wl in _wrap_lines(bt, W):
+            buf += _enc(wl) + LF
     addr = emitter.get("address") or cfg.get("station_address") or ""
     for wl in _wrap_lines(addr, W):
         buf += _enc(wl) + LF
     phone = emitter.get("phone") or cfg.get("station_phone") or ""
-    if phone:
-        buf += _enc(f"Tel: {_safe(phone)}") + LF
+    em_email = str(emitter.get("email") or "").strip()
+    if phone and em_email and not is_58mm and len(f"Tel: {phone} | {em_email}") <= W:
+        buf += _enc(f"Tel: {_safe(phone)} | {_safe(em_email)}") + LF
+    else:
+        if phone:
+            buf += _enc(f"Tel: {_safe(phone)}") + LF
+        if em_email:
+            for wl in _wrap_lines(em_email, W):
+                buf += _enc(wl) + LF
 
     buf += _div("=", W)
     buf += BOLD_ON
@@ -379,9 +428,10 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
         buf += _enc(wl) + LF
     buf += BOLD_OFF
 
-    if not is_pe and not is_contingency:
-        schema = totals.get("schema_version") or "4.4"
-        buf += _enc(f"Esquema Hacienda v{schema}") + LF
+    if not is_contingency:
+        schema = totals.get("schema_version") or ("2.1" if is_pe else "4.4")
+        schema_txt = f"SUNAT UBL {schema}" if is_pe else f"Esquema Hacienda v{schema}"
+        buf += _enc(schema_txt) + LF
 
     consecutive = doc.get("consecutive") or (
         f"{doc.get('serie') or ''}-{doc.get('correlativo') or ''}".strip("-")
@@ -407,7 +457,15 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
     # ── Metadatos operativos GasNova ─────────────────────────────────────────
     emitted_raw = doc.get("emitted_at") or doc.get("created_at") or ""
     date_str = str(emitted_raw)[:19].replace("T", " ") if emitted_raw else datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-    buf += _lr_bytes("FECHA:", date_str, W)
+    buf += _lr_bytes("FECHA EMISION:", date_str, W)
+    dispensed_raw = str(doc.get("dispensed_at") or "").strip()
+    if dispensed_raw:
+        if len("HORA DESPACHO:") + 1 + len(dispensed_raw) <= W:
+            buf += _lr_bytes("HORA DESPACHO:", dispensed_raw, W)
+        else:
+            buf += _enc("HORA DESPACHO:") + LF
+            for wl in _wrap_lines(dispensed_raw, W):
+                buf += _enc(wl) + LF
     if doc.get("pump_label"):
         buf += _lr_bytes("SURTIDOR:", str(doc["pump_label"]), W)
     if doc.get("shift_id"):
@@ -416,33 +474,51 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
         buf += _lr_bytes("CAJERO:", str(doc["cashier_name"]), W)
     buf += _lr_bytes("MONEDA:", currency, W)
 
-    # ── Receptor ─────────────────────────────────────────────────────────────
-    rec_name = str(receiver.get("rznSocial") or receiver.get("name") or "").strip()
+    # ── Receptor (TE/BV, FE y NC) ────────────────────────────────────────────
+    rec_name = str(receiver.get("rznSocial") or receiver.get("name") or "Clientes Varios").strip()
     rec_id = str(receiver.get("numDoc") or receiver.get("identification") or "").strip()
     rec_email = str(receiver.get("email") or "").strip()
+    rec_phone = str(receiver.get("phone") or receiver.get("telefono") or "").strip()
     rec_addr = str(receiver.get("direccion") or receiver.get("address") or "").strip()
     rec_act = str(receiver.get("actividadEconomica") or receiver.get("activity_code") or "").strip()
     plate = str(doc.get("vehicle_plate") or "").strip().upper()
 
-    if rec_name or rec_id or plate:
+    buf += _div("-", W)
+    buf += BOLD_ON + _enc("CLIENTE") + LF + BOLD_OFF
+    for wl in _wrap_lines(rec_name, W):
+        buf += _enc(wl) + LF
+    if rec_id and rec_id != "00000000":
+        rec_doc_label = ("R.U.C." if len(rec_id) == 11 else "DNI") if is_pe else "Cedula"
+        buf += _enc(f"{rec_doc_label}: {_safe(rec_id)}") + LF
+    if not is_pe and rec_act:
+        buf += _enc(f"Act. Econ.: {_safe(rec_act)}") + LF
+    if rec_email:
+        for wl in _wrap_lines(f"Correo: {rec_email}", W):
+            buf += _enc(wl) + LF
+    if rec_phone:
+        buf += _enc(f"Tel: {_safe(rec_phone)}") + LF
+    if rec_addr:
+        for wl in _wrap_lines(rec_addr, W):
+            buf += _enc(wl) + LF
+    if plate:
+        buf += BOLD_ON + _enc(f"PLACA / MATRICULA: {_safe(plate)}") + LF + BOLD_OFF
+
+    # ── Documento de referencia (NC / ND) ────────────────────────────────────
+    if isinstance(reference, dict) and (reference.get("number") or reference.get("reason")):
         buf += _div("-", W)
-        buf += BOLD_ON + _enc("CLIENTE") + LF + BOLD_OFF
-        if rec_name:
-            for wl in _wrap_lines(rec_name, W):
+        buf += BOLD_ON + _enc("DOCUMENTO DE REFERENCIA") + LF + BOLD_OFF
+        ref_type_lbl = _ref_doc_label(str(reference.get("document_type") or ""), is_pe)
+        for wl in _wrap_lines(f"Tipo: {ref_type_lbl}", W):
+            buf += _enc(wl) + LF
+        if reference.get("number"):
+            for wl in _wrap_lines(f"Ref: {reference['number']}", W):
                 buf += _enc(wl) + LF
-        if rec_id and rec_id != "00000000":
-            rec_doc_label = ("RUC" if len(rec_id) == 11 else "DNI") if is_pe else "ID"
-            buf += _enc(f"{rec_doc_label}: {_safe(rec_id)}") + LF
-        if rec_email:
-            for wl in _wrap_lines(f"Correo: {rec_email}", W):
+        ref_code = str(reference.get("code") or "").strip()
+        ref_reason = str(reference.get("reason") or "").strip()
+        if ref_code or ref_reason:
+            reason_txt = f"Cod {ref_code}: {ref_reason}".strip(": ")
+            for wl in _wrap_lines(reason_txt, W):
                 buf += _enc(wl) + LF
-        if not is_pe and rec_act:
-            buf += _enc(f"Act. Econ.: {_safe(rec_act)}") + LF
-        if rec_addr:
-            for wl in _wrap_lines(rec_addr, W):
-                buf += _enc(wl) + LF
-        if plate:
-            buf += BOLD_ON + _enc(f"PLACA / MATRICULA: {_safe(plate)}") + LF + BOLD_OFF
 
     # ── Detalle multi-línea ──────────────────────────────────────────────────
     buf += _div("-", W)
@@ -450,7 +526,8 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
     buf += _div("-", W)
     for line in lines:
         desc = str(line.get("description") or line.get("descripcion") or line.get("fuel_type") or "Combustible")
-        code = str(line.get("cabys_code") or line.get("codigoCabys") or line.get("product_code") or line.get("codProducto") or "")
+        cabys = str(line.get("cabys_code") or line.get("codigoCabys") or "").strip()
+        prod_code = str(line.get("product_code") or line.get("codProducto") or line.get("sku") or "").strip()
         qty = float(line.get("quantity") or line.get("cantidad") or line.get("volume") or 0)
         unit = str(line.get("unit_measure") or line.get("unidad") or ("GLL" if is_pe else "L"))
         tot = float(line.get("total_line") or line.get("amount") or line.get("mtoValorVenta") or 0)
@@ -458,8 +535,17 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
 
         for wl in _wrap_lines(desc, W):
             buf += _enc(wl) + LF
-        if code:
-            buf += _enc(f"Cod: {_safe(code)}") + LF
+        if not is_pe and cabys:
+            buf += _enc(f"CAByS: {_safe(cabys)}") + LF
+        elif prod_code:
+            buf += _enc(f"Cod: {_safe(prod_code)}") + LF
+        attrs = line.get("attributes") or line.get("atributos") or []
+        for attr in attrs:
+            if isinstance(attr, dict) and str(attr.get("value") or "").strip():
+                acode = str(attr.get("code") or "")
+                albl = "Placa / Matricula" if acode == "7000" else f"Attr {acode}"
+                for wl in _wrap_lines(f"  {albl}: {attr['value']}", W):
+                    buf += _enc(wl) + LF
         buf += _lr_bytes(f"  {qty:.3f} {unit} x {cur}{u_price:.2f}", f"{cur}{tot:.2f}", W)
 
     # ── Totales e impuestos ──────────────────────────────────────────────────
@@ -497,7 +583,7 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
     buf += _lr_bytes("TOTAL:", f"{cur}{grand:.2f}", W)
     buf += BOLD_OFF
 
-    if is_pe and totals.get("amount_in_words"):
+    if totals.get("amount_in_words"):
         for wl in _wrap_lines(f"SON: {totals['amount_in_words']}", W):
             buf += _enc(wl) + LF
 
@@ -511,6 +597,30 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
     pm_lbl = _payment_method_label(str(doc.get("payment_method") or "01"), str(doc.get("payment_label") or ""))
     buf += _lr_bytes("MEDIO PAGO:", pm_lbl, W)
 
+    # ── Observaciones y otros datos ──────────────────────────────────────────
+    notes_txt = str(doc.get("notes") or "").strip()
+    extra_fields = doc.get("extra_fields") or []
+    valid_extras = [
+        (str(ef.get("label") or "").strip(), str(ef.get("value") or "").strip())
+        for ef in extra_fields
+        if isinstance(ef, dict)
+        and str(ef.get("label") or "").strip()
+        and str(ef.get("value") or "").strip()
+        and not (
+            dispensed_raw
+            and str(ef.get("label") or "").strip().lower() in ("hora despacho", "fecha despacho", "despacho")
+        )
+    ]
+    if valid_extras or notes_txt:
+        buf += _div("-", W)
+        buf += BOLD_ON + _enc("OBSERVACIONES") + LF + BOLD_OFF
+        for lbl, val in valid_extras:
+            for wl in _wrap_lines(f"{lbl}: {val}", W):
+                buf += _enc(wl) + LF
+        if notes_txt:
+            for wl in _wrap_lines(notes_txt, W):
+                buf += _enc(wl) + LF
+
     # ── Bloque QR y legal ────────────────────────────────────────────────────
     buf += _div("=", W)
     buf += ALIGN_CTR
@@ -523,10 +633,13 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
             buf += _enc(wl) + LF
     else:
         if qr_enabled and qr_string:
-            buf += _escpos_qr(qr_string, module_size=4 if is_58mm else 5, ec_level=49)
+            # RS 113-2018/SUNAT requiere nivel Q (50); CR usa nivel M (49)
+            buf += _escpos_qr(qr_string, module_size=4 if is_58mm else 5, ec_level=50 if is_pe else 49)
             buf += LF
-        if doc.get("digest_hash"):
-            buf += _enc(f"Resumen: {_safe(str(doc['digest_hash'])[:W - 9])}") + LF
+        digest_readable = _decode_digest_hash(str(doc.get("digest_hash") or ""))
+        if digest_readable:
+            for wl in _wrap_lines(f"Valor Resumen: {digest_readable}", W):
+                buf += _enc(wl) + LF
         if doc.get("cpe_query_url"):
             buf += _enc("Consulte su comprobante en:") + LF
             for wl in _wrap_lines(str(doc["cpe_query_url"]), W):
@@ -534,7 +647,7 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
             if doc.get("cpe_user"):
                 buf += _enc(f"Usr: {_safe(doc['cpe_user'])}  Clave: {_safe(doc.get('cpe_pass') or '')}") + LF
         legend = totals.get("legal_legend") or (
-            "Representacion impresa del comprobante electronico."
+            pe_legends.get(doc_type, "Representacion impresa del comprobante electronico.")
             if is_pe
             else "Autorizada mediante resolucion N MH-DGT-RES-0027-2024"
         )
@@ -542,7 +655,12 @@ def _build_fiscal_receipt_bytes(doc: Dict[str, Any], cfg: Dict[str, Any] = _prin
             buf += _enc(wl) + LF
 
     buf += LF
-    buf += BOLD_ON + _enc("Gracias por su preferencia!") + LF + BOLD_OFF
+    footer1 = (cfg.get("invoice_footer_1") if doc_type == "01" else cfg.get("ticket_footer_1")) or "Gracias por su preferencia!"
+    footer2 = (cfg.get("invoice_footer_2") if doc_type == "01" else cfg.get("ticket_footer_2")) or ""
+    buf += BOLD_ON + _enc(footer1) + LF + BOLD_OFF
+    if footer2:
+        for wl in _wrap_lines(str(footer2), W):
+            buf += _enc(wl) + LF
     buf += FEED_N(feed_n)
     buf += cut_cmd
     return bytes(buf)

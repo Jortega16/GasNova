@@ -24,13 +24,17 @@ from fastapi import WebSocket
 
 
 class LiveBroadcaster:
-    def __init__(self, min_status_interval_s: float = 0.15) -> None:
+    def __init__(self, min_status_interval_s: float = 0.08) -> None:
         self._connections: set[WebSocket] = set()
         self._latest_snapshot: dict[str, Any] | None = None
         self._min_status_interval_s = min_status_interval_s
         self._last_status_sent_at: float = 0.0
         self._pending_status_task: asyncio.Task[None] | None = None
         self._pending_status_pump: int | None = None
+
+    @property
+    def has_clients(self) -> bool:
+        return bool(self._connections)
 
     def set_latest_snapshot(self, snapshot: dict[str, Any] | None) -> None:
         """Guarda una copia del último snapshot listo para empujar por WS."""

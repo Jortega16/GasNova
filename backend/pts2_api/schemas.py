@@ -14,6 +14,7 @@ class ApiModel(BaseModel):
 class HealthResponse(ApiModel):
     ok: bool
     pts2: dict[str, Any] | None = None
+    pts2_ws: dict[str, Any] | None = None
     error: str | None = None
 
 
@@ -115,6 +116,27 @@ class UserCreate(ApiModel):
     avatar: str | None = None
     pin: str = Field(min_length=4, max_length=4, pattern=r"^\d{4}$", description="PIN de 4 dígitos numéricos.")
     status: str = "Active"
+    must_change_pin: bool = False
+
+
+class UserUpdate(ApiModel):
+    name: str | None = None
+    role: str | None = None
+    avatar: str | None = None
+    status: str | None = None
+    pin: str | None = Field(default=None, min_length=4, max_length=4, pattern=r"^\d{4}$", description="Nuevo PIN de 4 dígitos numéricos.")
+    must_change_pin: bool | None = None
+
+
+class AdminChangePinRequest(ApiModel):
+    new_pin: str = Field(min_length=4, max_length=4, pattern=r"^\d{4}$", description="Nuevo PIN de 4 dígitos numéricos.")
+    must_change_pin: bool = False
+
+
+class SelfChangePinRequest(ApiModel):
+    current_pin: str = Field(min_length=4, max_length=4, pattern=r"^\d{4}$", description="PIN actual de 4 dígitos.")
+    new_pin: str = Field(min_length=4, max_length=4, pattern=r"^\d{4}$", description="Nuevo PIN personal de 4 dígitos.")
+    username: str | None = None
 
 
 class UserResponse(ApiModel):
@@ -124,6 +146,7 @@ class UserResponse(ApiModel):
     role: str
     avatar: str | None = None
     status: str
+    must_change_pin: bool = False
 
 
 class LoginRequest(ApiModel):

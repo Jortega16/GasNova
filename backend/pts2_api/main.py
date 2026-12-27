@@ -33,8 +33,10 @@ def _seed_database() -> None:
     try:
         from .routers.users import seed_initial_users_if_empty
         from .routers.shifts import seed_initial_shift_if_empty
+        from .cr_locations import seed_cr_locations_if_empty
         seed_initial_users_if_empty(db)
         seed_initial_shift_if_empty(db)
+        seed_cr_locations_if_empty(db)
     except Exception as exc:
         logger.warning("Seed error during startup: %s", exc)
     finally:
@@ -91,15 +93,18 @@ async def lifespan(app: FastAPI):
     app.state.pump_auth_shifts: dict[int, str] = {}
 
     worker_task = asyncio.create_task(scheduled_price_worker()) if not testing else None
+    from .live_poller import active_pump_live_poller
+    live_poller_task = asyncio.create_task(active_pump_live_poller(app)) if not testing else None
 
     yield
 
-    if worker_task is not None:
-        worker_task.cancel()
-        try:
-            await worker_task
-        except asyncio.CancelledError:
-            pass
+    for task in (live_poller_task, worker_task):
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     try:
         app.state.pts2_client.close()
@@ -128,6 +133,7 @@ def create_app() -> FastAPI:
             {"name": "scheduled-prices", "description": "Fuel price change schedules."},
             {"name": "print", "description": "Thermal receipt printing via ESC/POS (AON PR-255 / POS-80)."},
             {"name": "billing", "description": "Facturación electrónica CR/PE integrada con FacturacionOrba."},
+            {"name": "fleet", "description": "Gestión de tarjetas y flota (Prepago, Pospago y Fidelidad)."},
             {"name": "configuration", "description": "Mapeo de caras, mangueras y combustibles en el PTS-2 (3 pasos)."},
             {"name": "sync", "description": "Recuperación de transacciones faltantes desde la SD del PTS-2."},
         ],
@@ -204,9 +210,10 @@ def create_app() -> FastAPI:
     app.include_router(settings.router)
     app.include_router(configuration.router)
     app.include_router(sync.router)
-    from .routers import reconciliation, billing
+    from .routers import reconciliation, billing, fleet
     app.include_router(reconciliation.router)
     app.include_router(billing.router)
+    app.include_router(fleet.router)
 
     @app.exception_handler(PTS2Error)
     async def pts2_exception_handler(

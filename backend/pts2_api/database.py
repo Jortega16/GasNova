@@ -12,7 +12,7 @@ import os
 from typing import Generator
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 
 load_dotenv()
@@ -44,8 +44,31 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def init_db() -> None:
-    """Create all database tables.
+    """Create all database tables and apply safe additive columns.
 
-    For existing databases, use Alembic migrations instead.
+    For existing databases, use Alembic migrations for complex changes.
     """
     Base.metadata.create_all(bind=engine)
+    try:
+        inspector = inspect(engine)
+        if inspector.has_table("fiscal_documents"):
+            cols = {c["name"] for c in inspector.get_columns("fiscal_documents")}
+            stmts: list[str] = []
+            if "notes" not in cols:
+                stmts.append("ALTER TABLE fiscal_documents ADD COLUMN notes VARCHAR(500)")
+            if "extra_fields_json" not in cols:
+                stmts.append("ALTER TABLE fiscal_documents ADD COLUMN extra_fields_json JSON")
+            if "dispensed_at" not in cols:
+                stmts.append("ALTER TABLE fiscal_documents ADD COLUMN dispensed_at VARCHAR(80)")
+            if stmts:
+                with engine.begin() as conn:
+                    for stmt in stmts:
+                        conn.execute(text(stmt))
+        if inspector.has_table("users"):
+            user_cols = {c["name"] for c in inspector.get_columns("users")}
+            if "must_change_pin" not in user_cols:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN must_change_pin BOOLEAN NOT NULL DEFAULT FALSE"))
+    except Exception:
+        # Leave startup non-fatal for read-only/special engines; create_all handles new DBs.
+        pass

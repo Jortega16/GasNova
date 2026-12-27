@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { UserProfile } from '../types';
 import { api } from '../api';
 import { setAuthSession } from '../auth';
-import { Users, AlertCircle, Check, Shield, Delete } from 'lucide-react';
+import { Users, AlertCircle, Check, Shield, Delete, KeyRound } from 'lucide-react';
 
 interface LoginScreenProps {
   users: UserProfile[];
@@ -16,11 +16,21 @@ const roleTranslations: { [key: string]: string } = {
   Operator: 'Operador'
 };
 
+interface ForcedPinChangeState {
+  user: UserProfile;
+  currentPin: string;
+  token: string;
+  phase: 'new' | 'confirm';
+  newPin: string;
+}
+
 export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps) {
   const [selectedUser, setSelectedUser] = useState<UserProfile | null>(null);
   const [pin, setPin] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [success, setSuccess] = useState(false);
+  const [forcedChange, setForcedChange] = useState<ForcedPinChangeState | null>(null);
+  const [savingNewPin, setSavingNewPin] = useState(false);
 
   const activeUsers = users.filter(u => u.status === 'Active');
 
@@ -41,6 +51,76 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
     setPin('');
   };
 
+  const resetToProfileSelect = () => {
+    setSelectedUser(null);
+    setForcedChange(null);
+    setPin('');
+    setErrorMsg('');
+    setSuccess(false);
+    setSavingNewPin(false);
+  };
+
+  const handleForcedPinDigitComplete = (value: string) => {
+    if (!forcedChange) return;
+
+    if (forcedChange.phase === 'new') {
+      if (value === forcedChange.currentPin) {
+        setErrorMsg('El nuevo PIN debe ser diferente al PIN actual.');
+        setPin('');
+        return;
+      }
+      setForcedChange({ ...forcedChange, phase: 'confirm', newPin: value });
+      setPin('');
+      setErrorMsg('');
+      return;
+    }
+
+    if (value !== forcedChange.newPin) {
+      setErrorMsg('Los códigos PIN no coinciden. Intente de nuevo.');
+      setPin('');
+      return;
+    }
+
+    setSavingNewPin(true);
+    api.changeOwnPin(forcedChange.currentPin, value, forcedChange.token).then((res) => {
+      setSavingNewPin(false);
+      if (res.ok && res.data) {
+        const data = res.data;
+        const updatedUser: UserProfile = {
+          ...forcedChange.user,
+          id: data.id || forcedChange.user.id,
+          name: data.name || forcedChange.user.name,
+          username: data.username || forcedChange.user.username,
+          role: (data.role as UserProfile['role']) || forcedChange.user.role,
+          avatar: data.avatar || forcedChange.user.avatar,
+          status: (data.status as UserProfile['status']) || forcedChange.user.status,
+          must_change_pin: false,
+        };
+        const finalToken = data.token || forcedChange.token;
+        if (finalToken) {
+          setAuthSession(finalToken, {
+            id: updatedUser.id,
+            name: updatedUser.name,
+            username: updatedUser.username,
+            role: updatedUser.role,
+            avatar: updatedUser.avatar,
+            must_change_pin: false,
+          });
+        }
+        setSuccess(true);
+        setErrorMsg('');
+        setTimeout(() => {
+          onLoginSuccess(updatedUser);
+        }, 650);
+      } else {
+        setErrorMsg(
+          res.error?.replace(/^API error \(\d+\):\s*/, '') || 'No se pudo actualizar el PIN. Intente de nuevo.'
+        );
+        setPin('');
+      }
+    });
+  };
+
   const handleManualPinSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!selectedUser) {
@@ -50,21 +130,47 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
 
     api.verifyUserPin(selectedUser.username, pin).then(res => {
       if (res.ok && res.data) {
+        const data = res.data as Partial<UserProfile> & { token?: string };
+        const resolvedUser: UserProfile = {
+          ...selectedUser,
+          id: data.id || selectedUser.id,
+          name: data.name || selectedUser.name,
+          username: data.username || selectedUser.username,
+          role: (data.role as UserProfile['role']) || selectedUser.role,
+          avatar: data.avatar || selectedUser.avatar,
+          status: (data.status as UserProfile['status']) || selectedUser.status,
+          must_change_pin: Boolean(data.must_change_pin),
+        };
+
+        // Si el administrador marcó cambio obligatorio, exigir nuevo PIN ANTES de persistir la sesión
+        if (resolvedUser.must_change_pin) {
+          setForcedChange({
+            user: resolvedUser,
+            currentPin: pin,
+            token: data.token || '',
+            phase: 'new',
+            newPin: '',
+          });
+          setPin('');
+          setErrorMsg('');
+          return;
+        }
+
         // Guarda la sesión de la API (token Bearer) emitida por el backend
-        const data = res.data as { token?: string; id?: string; name?: string; username?: string; role?: string; avatar?: string };
         if (data.token) {
           setAuthSession(data.token, {
-            id: data.id || selectedUser.id,
-            name: data.name || selectedUser.name,
-            username: data.username || selectedUser.username,
-            role: data.role || selectedUser.role,
-            avatar: data.avatar || selectedUser.avatar,
+            id: resolvedUser.id,
+            name: resolvedUser.name,
+            username: resolvedUser.username,
+            role: resolvedUser.role,
+            avatar: resolvedUser.avatar,
+            must_change_pin: false,
           });
         }
         setSuccess(true);
         setErrorMsg('');
         setTimeout(() => {
-          onLoginSuccess(selectedUser);
+          onLoginSuccess(resolvedUser);
         }, 700);
       } else {
         // Fallback local check if connection failed (network error)
@@ -90,14 +196,17 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
 
   // Submit automatically when PIN gets to 4 digits
   React.useEffect(() => {
-    if (pin.length === 4 && selectedUser) {
-      // Small timeout for visual indicator feedback
+    if (pin.length === 4 && selectedUser && !savingNewPin && !success) {
       const t = setTimeout(() => {
-        handleManualPinSubmit();
+        if (forcedChange) {
+          handleForcedPinDigitComplete(pin);
+        } else {
+          handleManualPinSubmit();
+        }
       }, 150);
       return () => clearTimeout(t);
     }
-  }, [pin, selectedUser]);
+  }, [pin, selectedUser, forcedChange, savingNewPin, success]);
 
   return (
     <div 
@@ -187,8 +296,8 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
             </div>
           ) : (
             
-            /* STEP 2: Input PIN */
-            <div className="space-y-4 flex-grow flex flex-col justify-between min-h-[420px]" id="step-enter-pin-view">
+            /* STEP 2: Input PIN or STEP 3: Forced Change PIN */
+            <div className="space-y-4 flex-grow flex flex-col justify-between min-h-[420px]" id={forcedChange ? "step-force-change-pin-view" : "step-enter-pin-view"}>
               
               {/* Profile sub-header */}
               <div className="flex items-center justify-between bg-slate-50 border border-neutral-200/60 p-3 rounded-2xl">
@@ -201,20 +310,31 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
                 </div>
                 
                 <button
-                  onClick={() => {
-                    setSelectedUser(null);
-                    setPin('');
-                    setErrorMsg('');
-                  }}
+                  onClick={resetToProfileSelect}
                   className="text-xs font-sans font-bold text-slate-500 hover:text-slate-800 border-b border-dashed border-slate-300 hover:border-slate-800 cursor-pointer"
                 >
-                  Cambiar Operador
+                  {forcedChange ? 'Cancelar' : 'Cambiar Operador'}
                 </button>
               </div>
 
+              {forcedChange && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-left flex items-start gap-2">
+                  <KeyRound className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <p className="text-[11px] text-amber-900 leading-snug">
+                    <strong>Primer ingreso / cambio requerido:</strong> Por seguridad, defina su nuevo PIN personal de 4 dígitos antes de entrar.
+                  </p>
+                </div>
+              )}
+
               {/* PIN numeric indicators */}
               <div className="space-y-2 text-center">
-                <span className="block text-[10px] uppercase font-mono tracking-widest text-[#355e9e] font-bold">DIGITE CÓDIGO PIN</span>
+                <span className="block text-[10px] uppercase font-mono tracking-widest text-[#355e9e] font-bold">
+                  {forcedChange
+                    ? forcedChange.phase === 'new'
+                      ? 'PASO 1/2 · CREA TU NUEVO PIN (4 DÍGITOS)'
+                      : 'PASO 2/2 · CONFIRMA TU NUEVO PIN'
+                    : 'DIGITE CÓDIGO PIN'}
+                </span>
                 
                 <div className="flex items-center justify-center gap-4 py-2" id="pin-indicator-bullets">
                   {[0, 1, 2, 3].map((idx) => {
@@ -239,13 +359,35 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
                     <AlertCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />
                     <span>{errorMsg}</span>
                   </p>
+                ) : savingNewPin ? (
+                  <p className="text-[11px] text-[#355e9e] font-sans font-bold">
+                    Guardando nuevo PIN...
+                  </p>
                 ) : success ? (
                   <p className="text-[11px] text-emerald-600 font-sans font-bold flex items-center justify-center gap-1">
                     <Check className="w-4 h-4 text-emerald-500 shrink-0" />
-                    <span className="animate-pulse">Acceso Concedido...</span>
+                    <span className="animate-pulse">
+                      {forcedChange ? 'PIN actualizado. Ingresando...' : 'Acceso Concedido...'}
+                    </span>
                   </p>
+                ) : forcedChange?.phase === 'confirm' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForcedChange({ ...forcedChange, phase: 'new', newPin: '' });
+                      setPin('');
+                      setErrorMsg('');
+                    }}
+                    className="text-[10px] text-[#355e9e] underline font-mono cursor-pointer"
+                  >
+                    Volver a escribir el nuevo PIN
+                  </button>
                 ) : (
-                  <p className="text-[10px] text-slate-400 font-mono">Ingrese clave numérica de 4 dígitos</p>
+                  <p className="text-[10px] text-slate-400 font-mono">
+                    {forcedChange
+                      ? 'Debe ser distinto al PIN asignado anteriormente'
+                      : 'Ingrese clave numérica de 4 dígitos'}
+                  </p>
                 )}
               </div>
 
@@ -255,7 +397,7 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
                   <button
                     key={digit}
                     onClick={() => handleKeyPress(digit)}
-                    disabled={success || pin.length >= 4}
+                    disabled={success || savingNewPin || pin.length >= 4}
                     className="h-12 text-lg font-mono font-black text-slate-800 bg-slate-50 active:bg-[#1b365d] active:text-white hover:border-slate-400 rounded-xl border border-neutral-200 transition-colors cursor-pointer flex items-center justify-center focus:outline-none"
                   >
                     {digit}
@@ -265,7 +407,7 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
                 {/* Clear symbol button */}
                 <button
                   onClick={handleClear}
-                  disabled={success || !pin}
+                  disabled={success || savingNewPin || !pin}
                   className="h-12 text-xs font-sans font-extrabold text-red-600 bg-red-50 hover:bg-red-100 active:bg-red-200 rounded-xl border border-red-200 transition-colors cursor-pointer flex items-center justify-center focus:outline-none"
                   title="Borrar Todo"
                 >
@@ -275,7 +417,7 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
                 {/* Zero button */}
                 <button
                   onClick={() => handleKeyPress('0')}
-                  disabled={success || pin.length >= 4}
+                  disabled={success || savingNewPin || pin.length >= 4}
                   className="h-12 text-lg font-mono font-black text-slate-800 bg-slate-50 active:bg-[#1b365d] active:text-white rounded-xl border border-neutral-200 transition-colors cursor-pointer flex items-center justify-center focus:outline-none"
                 >
                   0
@@ -284,7 +426,7 @@ export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps)
                 {/* Backspace button */}
                 <button
                   onClick={handleBackspace}
-                  disabled={success || !pin}
+                  disabled={success || savingNewPin || !pin}
                   className="h-12 text-[#355e9e] bg-blue-50 active:bg-blue-100 rounded-xl border border-blue-200 transition-colors cursor-pointer flex items-center justify-center focus:outline-none"
                   title="Retroceder"
                 >

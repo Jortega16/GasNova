@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, Index, JSON
+from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, ForeignKey, Index, JSON
 from sqlalchemy.sql import func
 
 from .database import Base
@@ -60,6 +60,7 @@ class PumpTransaction(SaleIdentity, Base):
     raw_payload = Column(JSON, nullable=True)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
 
     __table_args__ = (Index("idx_pump_transaction", "pump_id", "transaction_id"),)
 
@@ -145,6 +146,7 @@ class TankConfiguration(Base):
     tank_name = Column(String(100), nullable=True)
     product_code = Column(String(50), nullable=True)
     capacity = Column(Float, nullable=True, comment="Capacidad en litros")
+    max_height_mm = Column(Float, nullable=True, default=3500.0, comment="Altura máxima local de la geometría del tanque")
     status = Column(String(50), default="active", nullable=False)
     location = Column(String(200), nullable=True)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
@@ -163,6 +165,7 @@ class User(Base):
     avatar = Column(String(50), nullable=True)
     pin = Column(String(200), nullable=False)  # salt:hash (pbkdf2_hmac), ver security.hash_pin
     status = Column(String(50), default="Active", nullable=False)
+    must_change_pin = Column(Boolean, default=False, nullable=False, server_default="false")
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
 
 
@@ -225,6 +228,8 @@ class BillingIntegration(Base):
     enabled = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
     __table_args__ = (Index("uq_billing_integration_tenant_env", "tenant_id", "environment", unique=True),)
 
 
@@ -379,6 +384,9 @@ class FiscalDocument(Base):
     payment_method = Column(String(4), default="01", nullable=False)
     payment_label = Column(String(50), nullable=True)
     vehicle_plate = Column(String(32), nullable=True)
+    dispensed_at = Column(String(80), nullable=True)
+    notes = Column(String(500), nullable=True)
+    extra_fields_json = Column(JSON, nullable=True)
     cashier_name = Column(String(100), nullable=True)
     pump_label = Column(String(100), nullable=True)
 
@@ -397,3 +405,112 @@ class FiscalDocument(Base):
     emitted_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class CrProvince(Base):
+    """Catálogo territorial de Costa Rica — Provincias (código Hacienda 1..7)."""
+
+    __tablename__ = "cr_provinces"
+
+    id = Column(Integer, primary_key=True)
+    code = Column(String(2), nullable=False, unique=True, index=True)
+    name = Column(String(100), nullable=False)
+
+
+class CrCanton(Base):
+    """Catálogo territorial de Costa Rica — Cantones (código Hacienda 01..XX)."""
+
+    __tablename__ = "cr_cantons"
+
+    id = Column(Integer, primary_key=True)
+    province_id = Column(Integer, ForeignKey("cr_provinces.id"), nullable=False, index=True)
+    code = Column(String(2), nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+
+
+class CrDistrict(Base):
+    """Catálogo territorial de Costa Rica — Distritos (código Hacienda 01..XX)."""
+
+    __tablename__ = "cr_districts"
+
+    id = Column(Integer, primary_key=True)
+    canton_id = Column(Integer, ForeignKey("cr_cantons.id"), nullable=False, index=True)
+    province_id = Column(Integer, ForeignKey("cr_provinces.id"), nullable=False, index=True)
+    code = Column(String(2), nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+
+
+class FleetCard(Base):
+    """Tarjeta de flota o fidelidad (Prepago, Pospago/Crédito o Fidelidad)."""
+
+    __tablename__ = "fleet_cards"
+
+    id = Column(Integer, primary_key=True, index=True)
+    card_code = Column(String(64), unique=True, nullable=False, index=True)
+    rfid_tag = Column(String(64), nullable=True, index=True)
+    card_type = Column(String(20), nullable=False, default="prepaid", index=True)  # prepaid | postpaid | loyalty
+    holder_name = Column(String(160), nullable=False)
+    company_name = Column(String(160), nullable=True)
+    identification = Column(String(30), nullable=True)
+    email = Column(String(160), nullable=True)
+    phone = Column(String(40), nullable=True)
+    vehicle_plate = Column(String(32), nullable=True, index=True)
+    allowed_fuels = Column(JSON, nullable=True)  # list[str] | None (all allowed)
+    require_odometer = Column(Boolean, default=False, nullable=False)
+    balance = Column(Float, default=0.0, nullable=False)
+    credit_limit = Column(Float, default=0.0, nullable=False)
+    credit_used = Column(Float, default=0.0, nullable=False)
+    daily_limit = Column(Float, default=0.0, nullable=False)
+    points_balance = Column(Integer, default=0, nullable=False)
+    points_rate = Column(Float, default=1.0, nullable=False)
+    discount_pct = Column(Float, default=0.0, nullable=False)
+    status = Column(String(20), default="active", nullable=False, index=True)  # active | suspended | blocked
+    notes = Column(String(500), nullable=True)
+    last_used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class FleetCardTransaction(Base):
+    """Movimientos de saldo, crédito y puntos de tarjetas de flota/fidelidad."""
+
+    __tablename__ = "fleet_card_transactions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    card_id = Column(Integer, ForeignKey("fleet_cards.id"), nullable=False, index=True)
+    tx_type = Column(String(24), nullable=False, index=True)  # charge | topup | payment | points_earn | points_redeem | adjustment
+    amount = Column(Float, default=0.0, nullable=False)
+    volume = Column(Float, default=0.0, nullable=False)
+    points_delta = Column(Integer, default=0, nullable=False)
+    balance_after = Column(Float, default=0.0, nullable=False)
+    points_after = Column(Integer, default=0, nullable=False)
+    fuel_type = Column(String(50), nullable=True)
+    vehicle_plate = Column(String(32), nullable=True)
+    odometer_km = Column(String(32), nullable=True)
+    fiscal_document_id = Column(Integer, nullable=True)
+    shift_id = Column(String(50), nullable=True)
+    operator_name = Column(String(100), nullable=True)
+    reference = Column(String(120), nullable=True)
+    notes = Column(String(300), nullable=True)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
+class TankInventoryMovement(Base):
+    """Historial de movimientos de inventario de tanques (mermas, ajustes, vara, ATG, entregas)."""
+
+    __tablename__ = "tank_inventory_movements"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tank_id = Column(Integer, nullable=False, index=True)
+    movement_type = Column(String(32), nullable=False, index=True)  # delivery | manual_measurement | atg_reading | shrinkage | adjustment | recalibration
+    source = Column(String(24), nullable=False, index=True)  # manual | atg_probe | delivery | system
+    previous_volume = Column(Float, nullable=True)
+    new_volume = Column(Float, nullable=True)
+    delta_volume = Column(Float, default=0.0, nullable=False)
+    product_height_mm = Column(Float, nullable=True)
+    water_height_mm = Column(Float, nullable=True)
+    temperature_c = Column(Float, nullable=True)
+    reference = Column(String(120), nullable=True)
+    operator_name = Column(String(100), nullable=True)
+    notes = Column(String(500), nullable=True)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)

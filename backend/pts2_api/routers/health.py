@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends
 from pts2_sdk import PTS2Client
 
 from ..dependencies import get_pts2_client
+from ..pts_ws_bridge import pts_ws_bridge
 from ..schemas import HealthResponse
 
 router = APIRouter(tags=["health"])
@@ -22,7 +23,7 @@ router = APIRouter(tags=["health"])
 )
 def healthcheck(client: PTS2Client = Depends(get_pts2_client)) -> HealthResponse:
     """Comprueba que la API y el PTS-2 estén disponibles."""
-    return HealthResponse(ok=True, pts2=client.healthcheck())
+    return HealthResponse(ok=True, pts2=client.healthcheck(), pts2_ws=pts_ws_bridge.status())
 
 
 @router.get(

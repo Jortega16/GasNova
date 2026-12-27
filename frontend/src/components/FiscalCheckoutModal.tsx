@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Loader2, Printer, Receipt, Search, X, AlertTriangle, Car, Info } from 'lucide-react';
 import { api, printFiscalReceiptWindow } from '../api';
 import type { BillingConfig, FiscalDocumentRecord } from '../api/types';
+import { CrLocationSelect } from './CrLocationSelect';
+import { useCrLocations } from '../hooks/useCrLocations';
 
 export interface CheckoutLineDraft {
   trx_id: string;
@@ -117,7 +119,12 @@ export default function FiscalCheckoutModal({
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
+  const [province, setProvince] = useState('');
+  const [canton, setCanton] = useState('');
+  const [district, setDistrict] = useState('');
+  const [otrasSenas, setOtrasSenas] = useState('');
   const [activityCode, setActivityCode] = useState('');
+  const { parseCrAddressText } = useCrLocations(!isPe);
   const [activities, setActivities] = useState<Array<{ code: string; name: string }>>([]);
   const [plate, setPlate] = useState('');
   const [conditionOfSale, setConditionOfSale] = useState<'01' | '02'>('01');
@@ -178,7 +185,22 @@ export default function FiscalCheckoutModal({
         else if (!isPe) setIdType(inferCrIdType(clean));
         if (res.data.email) setEmail(res.data.email);
         if (res.data.phone) setPhone(res.data.phone);
-        if (res.data.address) setAddress(res.data.address);
+        if (!isPe) {
+          const parsedCr = parseCrAddressText(res.data.address || '', {
+            province: res.data.province || '',
+            canton: res.data.canton || '',
+            district: res.data.district || '',
+            otrasSenas: res.data.otras_senas || '',
+          });
+          setProvince(parsedCr.provinceCode || res.data.province || '');
+          setCanton(parsedCr.cantonCode || res.data.canton || '');
+          setDistrict(parsedCr.districtCode || res.data.district || '');
+          setOtrasSenas(parsedCr.otrasSenas || res.data.otras_senas || '');
+          if (parsedCr.formattedAddress) setAddress(parsedCr.formattedAddress);
+          else if (res.data.address) setAddress(res.data.address);
+        } else if (res.data.address) {
+          setAddress(res.data.address);
+        }
         if (res.data.activities && res.data.activities.length > 0) {
           setActivities(res.data.activities);
           setActivityCode(res.data.selected_activity_code || res.data.activities[0].code);
@@ -261,6 +283,14 @@ export default function FiscalCheckoutModal({
                 email: email.trim(),
                 phone: phone.trim(),
                 address: address.trim(),
+                ...(!isPe
+                  ? {
+                      province: province.trim(),
+                      canton: canton.trim(),
+                      district: district.trim(),
+                      otras_senas: otrasSenas.trim(),
+                    }
+                  : {}),
                 activity_code: activityCode.trim(),
               },
           emitter: config.emitter_profile?.tenant
@@ -333,6 +363,10 @@ export default function FiscalCheckoutModal({
               email: email.trim() || undefined,
               phone: phone.trim() || undefined,
               address: address.trim() || undefined,
+              province: !isPe ? (province.trim() || undefined) : undefined,
+              canton: !isPe ? (canton.trim() || undefined) : undefined,
+              district: !isPe ? (district.trim() || undefined) : undefined,
+              otras_senas: !isPe ? (otrasSenas.trim() || undefined) : undefined,
               activity_code: activityCode.trim() || undefined,
             },
         payment_method: paymentMethod,
@@ -659,12 +693,31 @@ export default function FiscalCheckoutModal({
             )}
           </div>
 
-          <input
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-            placeholder={isPe ? 'Dirección fiscal del cliente (recomendada en Factura)' : 'Dirección del receptor (opcional)'}
-            className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-          />
+          {isPe ? (
+            <input
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="Dirección fiscal del cliente (recomendada en Factura)"
+              className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+            />
+          ) : (
+            <CrLocationSelect
+              theme="dark"
+              valueMode="code"
+              compact
+              province={province}
+              canton={canton}
+              district={district}
+              otrasSenas={otrasSenas}
+              onChange={(next) => {
+                setProvince(next.province);
+                setCanton(next.canton);
+                setDistrict(next.district);
+                setOtrasSenas(next.otrasSenas);
+                setAddress(next.formattedAddress);
+              }}
+            />
+          )}
 
           {/* Actividad económica del receptor (Costa Rica v4.4) */}
           {!isPe && (
